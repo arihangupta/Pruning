@@ -33,7 +33,7 @@ def estimate(job: Job, jobs: List[Job], state) -> Optional[Range]:
 
 
 # Epochs a job runs (low, high). Used to derive a first range for compression jobs from the measured baselines.
-EPOCHS = {"cnn_base": (15, 50), "vit_base": (15, 50), "cnn_ft": (4, 4), "cnn_pruning": (3, 5), "cnn_pruning_kd": (5, 9), "cnn_kd": (4, 6),
+EPOCHS = {"cnn_base": (15, 50), "vit_base": (15, 50), "cnn_ft": (12, 52), "cnn_pruning": (10, 13), "cnn_pruning_kd": (14, 75), "cnn_kd": (13, 72),
           "vit_ft": (10, 10), "vit_pruning": (10, 12), "vit_kd": (15, 80)}
 # Hours per job, planning assumptions until the first such job has been measured (single A10G-class GPU).
 ASSUMED_H = {"smoke": (0.3, 1.0), "preflight": (0.01, 0.05), "variants": (0.05, 0.4), "signatures": (0.01, 0.1), "validate": (2, 8), "efficiency": (15, 90),

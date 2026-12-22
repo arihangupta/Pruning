@@ -220,22 +220,55 @@ def assert_all_trainable(model, opt, where):
                            f"e.g. {(frozen or missing)[:3]}")
 
 
-def kd_epoch(student, teacher, loader, opt, multi_label):
+def kd_cfg() -> dict:
+    return config.CNN_KD if KD_SETTINGS["settings"] == "unified" else config.CNN_KD_LEGACY
+
+
+def long_training(model, epochs, lr, loader):
+    """(optimizer, scheduler, patience) of the long phases, the same recipe as ViT KD. KD and the extra-training
+    control share it, so the control really has the KD budget."""
+    cfg = kd_cfg()
+    if "warmup_epochs" not in cfg:
+        return optim.Adam(model.parameters(), lr=lr), None, None
+    nb = MAX_BATCHES or min(len(loader), cfg["max_batches"] or len(loader))
+    opt = optim.AdamW(model.parameters(), lr=lr, weight_decay=cfg["weight_decay"])
+    sched = train.make_scheduler(opt, dict(scheduler="warmup_cosine", warmup_epochs=cfg["warmup_epochs"], min_lr=cfg["min_lr"], lr=lr), nb, epochs)
+    return opt, sched, cfg["early_stop_patience"]
+
+
+def recovery_training(model, loader):
+    """(epochs, lr, optimizer, scheduler) after plain pruning, the same recipe as ViT pruning recovery."""
+    c = config.CNN_PRUNE
+    if KD_SETTINGS["settings"] != "unified":                    # legacy reproduction: 2 epochs, Adam, constant lr
+        return c["finetune_epochs"], c["finetune_lr"], optim.Adam(model.parameters(), lr=c["finetune_lr"]), None
+    epochs, lr = config.DRY_RUN_EPOCHS if MAX_BATCHES else c["recovery_epochs"], c["recovery_lr"]
+    opt = optim.AdamW(model.parameters(), lr=lr, weight_decay=c["recovery_weight_decay"])
+    sched = optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs * (MAX_BATCHES or len(loader)), eta_min=c["recovery_min_lr"])
+    return epochs, lr, opt, sched
+
+
+def kd_epoch(student, teacher, loader, opt, multi_label, sched=None):
     assert_all_trainable(student, opt, "kd_epoch")
     teacher.eval(); student.train()
     for b, (imgs, labels) in enumerate(lim(loader)):
-        if config.CNN_KD["max_batches"] is not None and b >= config.CNN_KD["max_batches"]:
+        if kd_cfg()["max_batches"] is not None and b >= kd_cfg()["max_batches"]:
             break
         imgs, labels = imgs.to(DEVICE, non_blocking=True), labels.to(DEVICE, non_blocking=True)
         with torch.no_grad():
             t = teacher(imgs)
         loss = kd.kd_loss(student(imgs), t, labels, multi_label, KD_SETTINGS)
+        if not torch.isfinite(loss):
+            raise FloatingPointError("non-finite KD loss")
         opt.zero_grad(set_to_none=True)
         loss.backward()
+        if sched is not None:                       # the long recipe (long_training), as in ViT KD
+            torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0)
         opt.step()
+        if sched is not None:
+            sched.step()
 
 
-def finetune_epoch(model, loader, opt, multi_label):
+def finetune_epoch(model, loader, opt, multi_label, sched=None):
     assert_all_trainable(model, opt, "finetune_epoch")
     model.train()
     for imgs, labels in lim(loader):
@@ -244,7 +277,11 @@ def finetune_epoch(model, loader, opt, multi_label):
         if not torch.isfinite(loss):
             raise FloatingPointError("non-finite fine-tune loss")
         loss.backward()
+        if sched is not None:                       # the long recipe (long_training), as in ViT KD
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
+        if sched is not None:
+            sched.step()
 
 
 # ---------------------------------------------------------------------------
@@ -259,17 +296,17 @@ def val_metrics(model, ds, selection_ledger, tag):
     return res.metrics
 
 
-def trained_with_selection(model, ds, epochs, opt, step_fn, ledger, selection, tag, diag, loader, ckpt):
-    """`epochs` epochs of `step_fn` (each in its own compression window); keep the epoch with the best
+def trained_with_selection(model, ds, epochs, opt, step_fn, ledger, selection, tag, diag, loader, ckpt, sched=None, patience=None):
+    """Up to `epochs` epochs of `step_fn` (each in its own compression window); keep the epoch with the best
     validation macro AUC. Resumable after every epoch."""
     return resume.train_epochs(model, epochs=epochs, epoch_fn=lambda ep: step_fn(opt),
-                               val_fn=lambda ep: val_metrics(model, ds, selection, f"{tag}_ep{ep}"), opt=opt, sched=None,
+                               val_fn=lambda ep: val_metrics(model, ds, selection, f"{tag}_ep{ep}"), opt=opt, sched=sched, patience=patience,
                                ledger=ledger, selection=selection, tag=tag, log=diag, loader=loader, ckpt=ckpt)
 
 
 def extra_ft_epochs() -> int:
     e = config.EXTRA_FT["cnn"]["epochs"]
-    return config.CNN_KD["epochs"] + config.CNN_PRUNE["finetune_epochs"] if e == "auto" else int(e)
+    return kd_cfg()["epochs"] + config.CNN_PRUNE["finetune_epochs"] if e == "auto" else int(e)
 
 
 # ---------------------------------------------------------------------------
@@ -354,7 +391,7 @@ def run_method(method, baseline, base_meta, ds, ratio, seed, rows, diag):
     train_loader = data.make_loader(ds, "train", bs, augment="none", shuffle=True, seed=seed,
                                     num_workers=0 if MAX_BATCHES else 2)
     ckpt = resume.Checkpoint(ds, target.name, dict(
-        prune=config.CNN_PRUNE, cnn_kd=config.CNN_KD, kd=KD_SETTINGS, ft=config.EXTRA_FT["cnn"], ratio=ratio, max_batches=MAX_BATCHES,
+        prune=config.CNN_PRUNE, cnn_kd=kd_cfg(), kd=KD_SETTINGS, ft=config.EXTRA_FT["cnn"], ratio=ratio, max_batches=MAX_BATCHES,
         width=config.WIDTH_MULTIPLE["cnn"], init=config.KD_STUDENT_INIT["cnn"], importance=config.IMPORTANCE_LOSS))
     ledger = energy.CompressionLedger(f"{ds}:{chain}")
     selection = energy.CompressionLedger(f"{ds}:{chain}:selection")
@@ -374,18 +411,27 @@ def run_method(method, baseline, base_meta, ds, ratio, seed, rows, diag):
         raise ValueError(method)
 
     if method in ("pruning_kd", "kd"):
-        opt = optim.Adam(model.parameters(), lr=config.CNN_KD["lr"])
-        model, _ = trained_with_selection(model, ds, config.CNN_KD["epochs"], opt,
-                                          lambda o: kd_epoch(model, baseline, train_loader, o, ml),
-                                          ledger, selection, "kd", mdiag, train_loader, ckpt)
-        extra["kd"] = {**KD_SETTINGS, "epochs": config.CNN_KD["epochs"], "lr": config.CNN_KD["lr"]}
+        kd_epochs = config.DRY_RUN_EPOCHS if MAX_BATCHES else kd_cfg()["epochs"]
+        opt, sched, patience = long_training(model, kd_epochs, kd_cfg()["lr"], train_loader)
+        model, kd_best = trained_with_selection(model, ds, kd_epochs, opt,
+                                                lambda o: kd_epoch(model, baseline, train_loader, o, ml, sched),
+                                                ledger, selection, "kd", mdiag, train_loader, ckpt, sched, patience)
+        extra["kd"] = {**KD_SETTINGS, "epochs": kd_epochs, "lr": kd_cfg()["lr"]}
+        extra["selected_kd_epoch"] = kd_best
 
     ft_epochs = extra_ft_epochs() if method == "baseline_ft" else config.CNN_PRUNE["finetune_epochs"]
     ft_lr = config.EXTRA_FT["cnn"]["lr"] if method == "baseline_ft" else config.CNN_PRUNE["finetune_lr"]
-    opt = optim.Adam(model.parameters(), lr=ft_lr)
+    if method == "baseline_ft":
+        ft_epochs = config.DRY_RUN_EPOCHS if MAX_BATCHES else ft_epochs
+        opt, sched, patience = long_training(model, ft_epochs, ft_lr, train_loader)
+    elif method == "pruning":
+        ft_epochs, ft_lr, opt, sched = recovery_training(model, train_loader)
+        patience = None
+    else:
+        opt, sched, patience = optim.Adam(model.parameters(), lr=ft_lr), None, None
     model, best_ep = trained_with_selection(model, ds, ft_epochs, opt,
-                                            lambda o: finetune_epoch(model, train_loader, o, ml),
-                                            ledger, selection, "finetune", mdiag, train_loader, ckpt)
+                                            lambda o: finetune_epoch(model, train_loader, o, ml, sched),
+                                            ledger, selection, "finetune", mdiag, train_loader, ckpt, sched, patience)
     extra.update(finetune=dict(epochs=ft_epochs, lr=ft_lr), selected_finetune_epoch=best_ep)
 
     if method in RATIO_METHODS:

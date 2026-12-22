@@ -133,10 +133,16 @@ WIDTH_MULTIPLE = dict(vit=32, cnn=8)
 CNN_PRUNE = dict(
     importance_batches=50,        # batches used for channel importance per stage
     calib_epochs=1, calib_max_batches=150, calib_lr=3e-4,   # local per-stage calibration
-    finetune_epochs=2, finetune_lr=1e-4,                     # global fine-tune
+    finetune_epochs=2, finetune_lr=1e-4,                     # short global fine-tune after KD (kd, pruning_kd)
+    # Plain pruning (no KD): the ViT recovery budget and schedule (VIT_ONESHOT: AdamW, cosine, 10 epochs, best epoch kept)
+    recovery_epochs=10, recovery_lr=1e-4, recovery_min_lr=1e-6, recovery_weight_decay=0.01,
     batch_sizes={"dermamnist": 32, "pathmnist": 16, "bloodmnist": 32, "chestmnist": 16},
 )
-CNN_KD = dict(epochs=2, lr=3e-4, max_batches=None)
+# Same training budget and schedule as VIT_KD (AdamW, linear warmup + cosine, up to 50 epochs, early stopping);
+# only the peak learning rate and the batch size (CNN_PRUNE.batch_sizes) are the ResNet's own.
+CNN_KD = dict(epochs=50, lr=3e-4, min_lr=1e-6, weight_decay=0.01, warmup_epochs=3,
+              early_stop_patience=10, max_batches=None)
+CNN_KD_LEGACY = dict(epochs=2, lr=3e-4, max_batches=None)   # --legacy_kd only: Adam, constant lr, no early stopping
 VIT_KD = dict(epochs=50, lr=5e-4, min_lr=1e-6, weight_decay=0.01, warmup_epochs=3,
               early_stop_patience=10, batch_size=64)
 VIT_ONESHOT = dict(
@@ -147,7 +153,7 @@ VIT_ONESHOT = dict(
 # Section 3.2 extra-training control ('baseline_ft'): the baseline fine-tuned for the same number of
 # additional epochs as the compression pipelines of that family. 'auto' =
 #   CNN: CNN_KD.epochs + CNN_PRUNE.finetune_epochs (the pruning_kd budget; per-stage calibration is
-#        <1 epoch of partial training and is not counted)
+#        <1 epoch of partial training and is not counted), with the schedule and early stopping of CNN_KD
 #   ViT: VIT_ONESHOT.recovery_epochs (the pruning budget; KD students are separate models whose
 #        control is the student-architecture baseline)
 EXTRA_FT = {"cnn": dict(epochs="auto", lr=CNN_PRUNE["finetune_lr"]),

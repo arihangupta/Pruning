@@ -117,8 +117,13 @@ rest is measured, and the script exits with an error.
   from the ImageNet ResNet-50 structurally pruned to the student widths by data-free L1 norm (`"random"` is
   the alternative). Recorded in meta.json as `student_init` and `student_init_criterion`.
 * Unified KD settings via `kd.kd_loss` (Findings 2). `--legacy_kd` reproduces the old values into `*_repro`.
-* Extra-training control `baseline_ft` (3.2): the baseline fine-tuned for `CNN_KD.epochs + finetune_epochs`
-  (= the pruning_kd budget, 4 epochs).
+* KD training budget: `kd` and `pruning_kd` use the ViT KD recipe (AdamW, 3 warmup epochs + cosine, gradient clipping, up to 50 epochs,
+  early stopping after 10 epochs without improvement) instead of 2 epochs at a constant learning rate. Only the peak learning
+  rate (3e-4) and the batch size stay ResNet-specific. `--legacy_kd` keeps the 2 epochs (`CNN_KD_LEGACY`).
+* Extra-training control `baseline_ft` (3.2): the baseline fine-tuned for up to `CNN_KD.epochs + finetune_epochs` = 52 epochs with
+  the same schedule and early stopping (= the pruning_kd budget). Plain `pruning` gets the ViT recovery
+  recipe after its calibration (AdamW, cosine, 10 epochs, best epoch kept) instead of 2 epochs. pruning vs pruning_kd still
+  differs in training length (10 vs up to 52 epochs) as well as in distillation.
 * Energy windows (2.4) cover only compression compute (importance, pruning, calibration, fine-tune and KD
   epochs, student initialization). Validation used to pick checkpoints is measured in its own ledger and
   **counted in `compression_energy_J` by default** (step `<method>_selection_eval`), because it is a real
