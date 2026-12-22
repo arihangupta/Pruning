@@ -1,0 +1,147 @@
+"""Run the whole experiment: python run.py [--test]. Finished work is skipped, so to resume or retry just start it again."""
+import json
+import random
+import sys
+import time
+import traceback
+
+import numpy as np
+import pandas as pd
+import torch
+
+from config import ARCHS, BENCH_BATCHES, BENCH_SECONDS, DATASETS, EPOCHS, FT_EPOCHS, KD, PRECISIONS, RATIOS, REPEATS, ROOT, SEED
+from data import DEV, download
+from engine import Engine, build as build_engine
+from models import build, prune
+from train import auc_acc, bootstrap, fit, measure, predict
+
+failed = []
+
+
+def plan():
+    """name, architecture, width kept, model it starts from (None = ImageNet), teacher, epochs"""
+    for a in ARCHS:
+        yield a, a, 1, None, None, EPOCHS
+        yield f"{a}-ft", a, 1, a, None, FT_EPOCHS  # control: the extra training of pruning, without pruning
+        for r in RATIOS:
+            yield f"{a}-prune{r}", a, 1 - r, a, None, FT_EPOCHS
+            if a == "resnet50":
+                yield f"{a}-prune{r}-kd", a, 1 - r, a, a, EPOCHS
+    for teacher, student in KD:
+        yield f"{student}-kd-{teacher}", student, 1, None, teacher, EPOCHS
+
+
+def attempt(label, fn, *args):
+    """A failure is printed and remembered; the rest goes on."""
+    t = time.time()
+    print(f"{time.strftime('%d %b %H:%M')}  {label}", flush=True)
+    try:
+        fn(*args)
+        print(f"    done in {(time.time() - t) / 60:.1f} min", flush=True)
+    except Exception:
+        traceback.print_exc()
+        failed.append(label)
+    torch.cuda.empty_cache()
+
+
+def load(ds, name):
+    _, arch, keep, *_ = next(p for p in plan() if p[0] == name)
+    net = build(arch, DATASETS[ds], keep)
+    net.load_state_dict(torch.load(ROOT / "models" / ds / name / "model.pt"))
+    return net.to(DEV).eval()
+
+
+def train(ds, name, arch, keep, start, teacher, epochs):
+    d = ROOT / "models" / ds / name
+    d.mkdir(parents=True, exist_ok=True)
+    torch.manual_seed(SEED)
+    net = build(arch, DATASETS[ds], keep, pretrained=start is None)
+    if start:
+        net = prune(load(ds, start).cpu(), net)
+    best, log = fit(net, ds, epochs, d / "checkpoint.pt", load(ds, teacher) if teacher else None)
+    torch.save(best, d / "model.pt")
+    (d / "log.json").write_text(json.dumps(log))  # written last: marks the model as finished
+    (d / "checkpoint.pt").unlink()
+
+
+def convert(ds, name, precision):
+    """Build the engine and evaluate it on the full test set."""
+    d = ROOT / "models" / ds / name
+    (d / f"{precision}.engine").write_bytes(build_engine(load(ds, name), ds, precision))
+    z, y = predict(Engine(d / f"{precision}.engine"), ds, "test")
+    np.savez(d / "tmp.npz", score=auc_acc(z, y), boot=bootstrap(z, y))
+    (d / "tmp.npz").rename(d / f"{precision}.npz")  # written last: marks the engine as finished
+
+
+def bench(ds, name, precision, repeat, csv):
+    net, rows = Engine(ROOT / "models" / ds / name / f"{precision}.engine"), []
+    for size in BENCH_BATCHES:
+        x, n = torch.randn(size, 3, 224, 224, device=DEV), 0
+
+        def loop(seconds):
+            nonlocal n
+            n, end = 0, time.time() + seconds
+            while time.time() < end:
+                net(x)
+                torch.cuda.synchronize()
+                n += 1
+        loop(BENCH_SECONDS / 5)  # warm up
+        seconds, joules = measure(lambda: loop(BENCH_SECONDS))
+        rows.append([ds, name, precision, repeat, size, 1000 * seconds / n, n * size / seconds, joules / n / size])
+    pd.DataFrame(rows, columns=["dataset", "model", "precision", "repeat", "batch", "ms", "img_s", "J_img"]).to_csv(
+        csv, mode="a", header=not csv.exists(), index=False)
+
+
+def report(csv):
+    """results.csv: every model and precision against its own fp32 baseline (the unpruned model or the teacher)."""
+    b = pd.read_csv(csv).groupby(["dataset", "model", "precision", "batch"])[["ms", "img_s", "J_img"]].median().unstack()
+    b.columns = [f"{m}_batch{n}" for m, n in b.columns]
+    rows = []
+    for ds in DATASETS:
+        for name, arch, keep, start, teacher, _ in plan():
+            for p in PRECISIONS:
+                base, d = teacher or start or name, ROOT / "models" / ds / name
+                if (ds, name, p) not in b.index or (ds, base, "fp32") not in b.index:
+                    continue
+                new, old = np.load(d / f"{p}.npz"), np.load(d.parent / base / "fp32.npz")
+                speed, ref = b.loc[(ds, name, p)], b.loc[(ds, base, "fp32")]
+                fast, energy = f"img_s_batch{BENCH_BATCHES[-1]}", f"J_img_batch{BENCH_BATCHES[-1]}"
+                joules = sum(e["joules"] for e in json.loads((d / "log.json").read_text()))
+                rows.append({"dataset": ds, "model": name, "precision": p, "auc": new["score"][0], "accuracy": new["score"][1],
+                             **dict(zip(["auc_low", "auc_high"], np.percentile(new["boot"], [2.5, 97.5]))),
+                             "auc_change": new["score"][0] - old["score"][0],
+                             **dict(zip(["change_low", "change_high"], np.percentile(new["boot"] - old["boot"], [2.5, 97.5]))),
+                             "params_M": sum(v.numel() for v in build(arch, DATASETS[ds], keep).parameters()) / 1e6,
+                             "engine_MB": (d / f"{p}.engine").stat().st_size / 1e6, **speed,
+                             "speedup": speed[fast] / ref[fast], "energy_ratio": speed[energy] / ref[energy], "training_kJ": joules / 1000,
+                             # images after which the energy spent on compressing is paid back
+                             "break_even_images": joules / (ref[energy] - speed[energy]) if name != base and speed[energy] < ref[energy] else None})
+    pd.DataFrame(rows).to_csv(ROOT / "results.csv", index=False)
+
+
+def main():
+    csv, out = ROOT / "bench.csv", ROOT / "models"
+    ROOT.mkdir(parents=True, exist_ok=True)
+    for ds in DATASETS:
+        attempt(f"data {ds}", download, ds)
+    jobs = [(ds, *p) for ds in DATASETS for p in plan()]
+    for i, j in enumerate(jobs, 1):
+        if not (out / j[0] / j[1] / "log.json").exists():
+            attempt(f"train {i}/{len(jobs)}: {j[0]} {j[1]}", train, *j)
+    todo = [(j[0], j[1], p) for j in jobs for p in PRECISIONS if (out / j[0] / j[1] / "log.json").exists()]
+    for i, (ds, name, p) in enumerate(todo, 1):
+        if not (out / ds / name / f"{p}.npz").exists():
+            attempt(f"convert {i}/{len(todo)}: {ds} {name} {p}", convert, ds, name, p)
+    done = set(map(tuple, pd.read_csv(csv)[["dataset", "model", "precision", "repeat"]].values)) if csv.exists() else set()
+    todo = [(*t, r) for r in range(REPEATS) for t in todo if (out / t[0] / t[1] / f"{t[2]}.npz").exists()]
+    random.Random(SEED).shuffle(todo)
+    for i, t in enumerate(todo, 1):
+        if t not in done:
+            attempt(f"benchmark {i}/{len(todo)}: {' '.join(map(str, t))}", bench, *t, csv)
+    attempt("report", report, csv)
+    print(f"\nFAILED ({len(failed)}): {failed}\nStart again to retry them." if failed else f"\nALL DONE: {ROOT / 'results.csv'}")
+    sys.exit(bool(failed))
+
+
+if __name__ == "__main__":
+    main()
