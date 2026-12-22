@@ -1,0 +1,43 @@
+# ---- Pipeline outputs: never commit data, checkpoints or results (created on the GPU instance) ----
+data_v2/
+models_v2*/
+results_v2*/
+cache_v2*/
+legacy_export_v2/
+# *_dryrun and *_repro roots are covered by the globs above.
+
+# Legacy data/checkpoint folders, if a copy is ever placed in the checkout
+datasets_balanced/
+datasets_npy/
+datasets_raw/
+PruneAndTrain/
+
+# Large binaries anywhere
+*.npz
+*.npy
+*.pth
+*.pt
+*.ckpt
+*.engine
+*.plan
+*.onnx
+*.ts
+*.safetensors
+
+# CodeCarbon / profiler / logs
+emissions*.csv
+.codecarbon*
+*.trace.json
+nohup.out
+*.log
+
+# Python / environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.ipynb_checkpoints/
+
+# OS / editor / local tool settings
+.DS_Store
+.claude/settings.local.json

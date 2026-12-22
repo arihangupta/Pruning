@@ -1,0 +1,14 @@
+# Optional GPU backends. Each one fails gracefully if missing: the variant is skipped (or falls back as
+# described in CHANGES.md) and the backend actually used is recorded in every results row.
+#
+# TensorRT (TRT fp32 / fp16 / int8 variants). The code uses the TensorRT >= 8.6 Python API
+# (execute_async_v3, set_input_shape, build_serialized_network) and also runs on TensorRT 10.x.
+# The TensorRT wheel must match the CUDA major version of your torch build (cu12 -> tensorrt-cu12).
+# INT8/FP16 engines are specific to the GPU architecture and TensorRT version: build them ON the
+# benchmarking instance (quantize.py / the pruning scripts do this), never copy them between machines.
+tensorrt>=8.6
+onnx>=1.14
+
+# torchao (weight-only int8 / int4 on GPU; set BUILD_TORCHAO=True in config.py or use quantize.py --torchao).
+# Needs torch >= 2.3; versions must be paired (torchao 0.x supports a narrow torch range).
+torchao>=0.5
