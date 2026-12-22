@@ -21,13 +21,19 @@ First a short test of every step on random images (its numbers mean nothing):
 ~/medcomp/env/bin/python scripts/run.py --test
 ```
 
-Then the real run. It keeps going after you disconnect:
+Then the real run, inside tmux so that it keeps going after you disconnect:
 
 ```bash
-nohup ~/medcomp/env/bin/python scripts/run.py >> ~/medcomp/run.log 2>&1 &
+tmux new -s medcomp
 ```
 ```bash
-tail -f ~/medcomp/run.log
+~/medcomp/env/bin/python scripts/run.py 2>&1 | tee -a ~/medcomp/run.log
+```
+
+Leave with Ctrl-b, then d. Come back with:
+
+```bash
+tmux attach -t medcomp
 ```
 
 If it stops, or some steps failed, start it again: finished steps are skipped and training continues from its last epoch.
