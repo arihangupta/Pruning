@@ -1,9 +1,14 @@
-torch==2.8.0
-torchvision==0.23.0
+# Versions that still work on Amazon Linux 2 (glibc 2.26)
+--extra-index-url https://pypi.nvidia.com
+torch==2.6.0
+torchvision==0.21.0
 timm==1.0.20
 onnx==1.18.0
+protobuf==6.33.6
 numpy==1.26.4
 pandas==2.2.3
 scipy==1.14.1
 nvidia-ml-py==12.575.51
-tensorrt-cu12==10.13.3.9
+tensorrt-cu12==10.7.0
+tensorrt-cu12-libs==10.7.0
+tensorrt-cu12-bindings==10.7.0
