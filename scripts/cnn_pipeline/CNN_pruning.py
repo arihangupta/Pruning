@@ -236,6 +236,17 @@ def long_training(model, epochs, lr, loader):
     return opt, sched, cfg["early_stop_patience"]
 
 
+def recovery_training(model, loader):
+    """(epochs, lr, optimizer, scheduler) after plain pruning, the same recipe as ViT pruning recovery."""
+    c = config.CNN_PRUNE
+    if KD_SETTINGS["settings"] != "unified":                    # legacy reproduction: 2 epochs, Adam, constant lr
+        return c["finetune_epochs"], c["finetune_lr"], optim.Adam(model.parameters(), lr=c["finetune_lr"]), None
+    epochs, lr = config.DRY_RUN_EPOCHS if MAX_BATCHES else c["recovery_epochs"], c["recovery_lr"]
+    opt = optim.AdamW(model.parameters(), lr=lr, weight_decay=c["recovery_weight_decay"])
+    sched = optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs * (MAX_BATCHES or len(loader)), eta_min=c["recovery_min_lr"])
+    return epochs, lr, opt, sched
+
+
 def kd_epoch(student, teacher, loader, opt, multi_label, sched=None):
     assert_all_trainable(student, opt, "kd_epoch")
     teacher.eval(); student.train()
@@ -413,6 +424,9 @@ def run_method(method, baseline, base_meta, ds, ratio, seed, rows, diag):
     if method == "baseline_ft":
         ft_epochs = config.DRY_RUN_EPOCHS if MAX_BATCHES else ft_epochs
         opt, sched, patience = long_training(model, ft_epochs, ft_lr, train_loader)
+    elif method == "pruning":
+        ft_epochs, ft_lr, opt, sched = recovery_training(model, train_loader)
+        patience = None
     else:
         opt, sched, patience = optim.Adam(model.parameters(), lr=ft_lr), None, None
     model, best_ep = trained_with_selection(model, ds, ft_epochs, opt,

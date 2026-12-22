@@ -133,7 +133,9 @@ WIDTH_MULTIPLE = dict(vit=32, cnn=8)
 CNN_PRUNE = dict(
     importance_batches=50,        # batches used for channel importance per stage
     calib_epochs=1, calib_max_batches=150, calib_lr=3e-4,   # local per-stage calibration
-    finetune_epochs=2, finetune_lr=1e-4,                     # global fine-tune
+    finetune_epochs=2, finetune_lr=1e-4,                     # short global fine-tune after KD (kd, pruning_kd)
+    # Plain pruning (no KD): the ViT recovery budget and schedule (VIT_ONESHOT: AdamW, cosine, 10 epochs, best epoch kept)
+    recovery_epochs=10, recovery_lr=1e-4, recovery_min_lr=1e-6, recovery_weight_decay=0.01,
     batch_sizes={"dermamnist": 32, "pathmnist": 16, "bloodmnist": 32, "chestmnist": 16},
 )
 # Same training budget and schedule as VIT_KD (AdamW, linear warmup + cosine, up to 50 epochs, early stopping);
