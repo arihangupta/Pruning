@@ -11,16 +11,14 @@ One loop for both architectures, so both use the same optimizer/scheduler/select
 """
 from __future__ import annotations
 
-import copy
 import math
-
 from typing import Callable, Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from . import config, data, energy, metrics
+from . import config, data, energy, metrics, resume
 
 
 def recipe(name: str, dataset: str) -> Dict[str, object]:
@@ -70,66 +68,62 @@ def validate(model, dataset: str, device, max_batches=None) -> Dict[str, float]:
 
 def fit(model: nn.Module, dataset: str, recipe_name: str, seed: int, device,
         max_batches: Optional[int] = None, tag: str = "train",
-        epoch_hook: Optional[Callable[[int, Dict[str, float]], None]] = None
+        epoch_hook: Optional[Callable[[int, Dict[str, float]], None]] = None, resume_key: Optional[str] = None
         ) -> Tuple[nn.Module, List[Dict[str, object]], Dict[str, object]]:
     """Train `model` on `dataset`'s train split; returns (selected model, per-epoch history, info).
 
     info: recipe, selected_epoch, best val metric, training_energy_J/_raw, training_wall_s,
-    and 'trainstate' (optimizer/scheduler state dicts) for artifacts.save_trainstate.
+    'resumed_at', and 'trainstate' (optimizer/scheduler state dicts) for artifacts.save_trainstate.
     """
     r = recipe(recipe_name, dataset)
     di = data.info(dataset)
     data.seed_everything(seed, deterministic=True)
     loader = data.make_loader(dataset, "train", r["batch_size"], augment=r["augment"], shuffle=True,
                               seed=seed, num_workers=0 if max_batches else r["num_workers"])
-    epochs = 1 if max_batches else int(r["epochs"])
+    epochs = config.DRY_RUN_EPOCHS if max_batches else int(r["epochs"])
     steps = max_batches or len(loader)
     model = model.to(device)
     opt = make_optimizer(model, r)
     sched = make_scheduler(opt, r, steps, epochs)
     ledger = energy.CompressionLedger(f"{dataset}:{tag}")
-    hist, best, best_state, best_ep, bad = [], -math.inf, None, -1, 0
-    sel = config.SELECTION_METRIC
-    for ep in range(epochs):
+    hist: List[Dict[str, object]] = []
+    ckpt = resume.Checkpoint(dataset, resume_key, dict(recipe=r, seed=seed, epochs=epochs, steps=steps)) if resume_key else None
+
+    def one_epoch(ep):
         model.train()
         tot, n = 0.0, 0
-        with ledger.step(f"{tag}_ep{ep}"):
-            for x, y in data.limit_batches(loader, max_batches):
-                x, y = x.to(device, non_blocking=True), y.to(device, non_blocking=True)
-                loss = task_loss(model(x), y, di.multi_label)
-                if not torch.isfinite(loss):
-                    raise FloatingPointError(f"{dataset}:{tag} non-finite training loss at epoch {ep}")
-                opt.zero_grad(set_to_none=True)
-                loss.backward()
-                if r.get("grad_clip"):
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), r["grad_clip"])
-                opt.step()
-                sched.step()
-                tot += loss.detach() * x.shape[0]   # no per-step host sync
-                n += x.shape[0]
+        for i, (x, y) in enumerate(data.limit_batches(loader, max_batches)):
+            x, y = x.to(device, non_blocking=True), y.to(device, non_blocking=True)
+            loss = task_loss(model(x), y, di.multi_label)
+            if not torch.isfinite(loss):
+                raise FloatingPointError(f"{dataset}:{tag} non-finite training loss at epoch {ep}")
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            if r.get("grad_clip"):
+                torch.nn.utils.clip_grad_norm_(model.parameters(), r["grad_clip"])
+            opt.step()
+            sched.step()
+            tot += loss.detach() * x.shape[0]   # no per-step host sync
+            n += x.shape[0]
+        return {"train_loss": float(tot / max(n, 1)), "lr": opt.param_groups[0]["lr"]}
+
+    def one_val(ep):
         vm = validate(model, dataset, device, max_batches)          # outside the window
-        w = ledger.steps[-1]
-        row = {"epoch": ep, "train_loss": float(tot / max(n, 1)), "lr": opt.param_groups[0]["lr"],
-               "epoch_energy_J": w["energy_J"], "epoch_wall_s": w["wall_s"], **metrics.prefixed(vm, "val_")}
-        hist.append(row)
-        print(f"  [{tag}] ep {ep}: loss {row['train_loss']:.4f} val {sel} {vm[sel]:.4f}")
         if epoch_hook:
             epoch_hook(ep, vm)
-        improved = vm[sel] > best
-        best, bad = (vm[sel], 0) if improved else (best, bad + 1)
-        if improved or r["select"] == "last":      # 'last' reproduces the legacy final-epoch save
-            best_ep = ep
-            best_state = copy.deepcopy({k: v.detach().cpu() for k, v in model.state_dict().items()})
-        if r["early_stop_patience"] and bad >= r["early_stop_patience"]:
-            print(f"  [{tag}] early stop at epoch {ep}")
-            break
-    model.load_state_dict(best_state)
+        return vm
+
+    sel = config.SELECTION_METRIC
+    model, best_ep = resume.train_epochs(model, epochs=epochs, epoch_fn=one_epoch, val_fn=one_val, opt=opt, sched=sched,
+                                         ledger=ledger, selection=None, tag=tag, log=hist, loader=loader, ckpt=ckpt,
+                                         patience=r["early_stop_patience"], select=r["select"])   # 'last' = legacy save
     t = ledger.totals()
     info = {"train_recipe": r, "selected_epoch": best_ep, "epochs_run": len(hist),
             f"best_val_{sel}": hist[best_ep][f"val_{sel}"], "training_energy_J": t["energy_J"],
             "training_energy_J_raw": t["energy_J_raw"], "training_wall_s": t["wall_s"],
+            "resumed_at": ckpt.resumed_at if ckpt else [],
             "trainstate": {"optimizer": opt.state_dict(), "lr_scheduler": sched.state_dict(),
-                           "epoch": len(hist) - 1, "selected_epoch": best_ep}}
+                           "epoch": len(hist) - 1, "selected_epoch": best_ep}, "_ckpt": ckpt}
     return model, hist, info
 
 
@@ -142,7 +136,7 @@ def save_baseline(model: nn.Module, arch: dict, dataset: str, source_arch: str, 
     meta = artifacts.new_meta(
         dataset=dataset, arch=arch, source_arch=source_arch, method_chain="baseline", precision="fp32",
         backend="torch_eager", seed=seed, source_model=None, init=init, provenance="v2",
-        **{k: v for k, v in info.items() if k != "trainstate"}, **(extra_meta or {}),
+        **{k: v for k, v in info.items() if k not in ("trainstate", "_ckpt")}, **(extra_meta or {}),
         **artifacts.measured_fields(model.cpu()))
     d = artifacts.save_torch_artifact(model.cpu(), meta)
     artifacts.save_trainstate(dataset, meta["model_id"], info["trainstate"])
@@ -152,6 +146,21 @@ def save_baseline(model: nn.Module, arch: dict, dataset: str, source_arch: str, 
     pd.DataFrame(hist).assign(model_id=meta["model_id"]).to_csv(out / f"{dataset}_{meta['model_id']}_history.csv", index=False)
     row = backends.result_row(d, meta, max_batches, **{k: info[k] for k in
                                                        ("selected_epoch", "epochs_run", "training_energy_J")})
-    p = out / f"{dataset}_baselines.csv"
-    pd.DataFrame([row]).to_csv(p, mode="a", header=not p.exists(), index=False)
+    artifacts.merge_csv(pd.DataFrame([row]), out / f"{dataset}_baselines.csv", ["model_id"])
+    if info.get("_ckpt"):
+        info["_ckpt"].clear()
     return meta
+
+
+def ensure_baseline_row(dataset: str, model_id: str, max_batches: Optional[int] = None) -> None:
+    """A run killed between saving the model and writing its results row: write the row, do not retrain."""
+    import pandas as pd
+    from . import artifacts, backends
+    p = config.RESULTS_ROOT / "baselines" / f"{dataset}_baselines.csv"
+    if p.exists() and model_id in set(pd.read_csv(p)["model_id"]):
+        return
+    d = config.artifact_dir(dataset, model_id)
+    meta = artifacts.read_meta(d)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    row = backends.result_row(d, meta, max_batches, **{k: meta.get(k) for k in ("selected_epoch", "epochs_run", "training_energy_J")})
+    artifacts.merge_csv(pd.DataFrame([row]), p, ["model_id"])

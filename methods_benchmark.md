@@ -29,7 +29,12 @@ image (threshold 1%).
 - Single-image latency (median and 95th percentile) over at least 300 iterations.
 - GPU energy per image at batch sizes 1 and 32.
 - GPU configurations: PyTorch eager FP32, FP16, autocast FP16 and BF16; TensorRT FP32, FP16 and INT8;
-  [torchao INT8/INT4 weight-only].
+  for the ViTs, torchao INT8 and INT4 weight-only, compared with the same model at FP32 compiled with the same
+  `torch.compile` mode. (torchao INT4 runs all remaining operations in BF16.)
+- TensorRT INT8 used explicit quantize/dequantize nodes on every convolution and linear layer. The precision each
+  layer really ran in was read from the engine inspector: [x]% of the weights ran in INT8.
+- For ResNet-50, INT4 is a simulation (per-channel fake-quantized weights): we report its accuracy only, never
+  speed, energy or size.
 - CPU configurations: PyTorch FP32 and INT8 at batch sizes 1 and 8, using all [n] physical cores. We
   report latency, throughput and, where the platform exposes RAPL, CPU energy.
 - One profiler trace per signature (50 batches at batch size 32) gave the fraction of time the GPU was busy.
@@ -59,3 +64,17 @@ and 5 repeats. Across these signatures, the abbreviated protocol differed from t
 [max]% (mean absolute difference [mean]%) in throughput, latency and energy per image.
 [If re-validation ran: The first comparison exceeded our 3% threshold ([max1]%), so we raised the minimum
 energy window to 20 s, which reduced the largest difference to [max2]%.]
+
+**Isolating the effect of compression.** On [PathMNIST] models we separated the network from everything around it. Each
+compressed model was measured directly next to the FP32 baseline of the same inference backend, at the same batch
+size, in random order and in 3 fresh processes, with inputs already on the GPU (batch sizes 1 to 256). We report the
+speedup and the energy ratio (idle power subtracted) with 95% confidence intervals of the paired log ratios. Speedup was
+split into the effect of the smaller network, the effect of lower precision, and their interaction. A linear fit
+batch time = a + b x batch size gave the fixed overhead and the per-image cost; fits with R2 < 0.98 or a typical error above
+15% at any batch size were rejected. We then measured the input pipelines alone (with a no-op model) and end to end, and
+called a result model-limited, data-limited or mixed depending on which part the end-to-end rate followed.
+[If permitted: core and memory clocks were varied separately to see which one throughput follows.]
+
+**Pruned widths.** Pruning kept the global importance ranking and then rounded each layer: ViT embedding and MLP widths to
+multiples of 32, ResNet-50 stage widths to multiples of 8, and whole attention heads with at least one per layer. We report
+the target ratio, the achieved unit ratio and the achieved parameter reduction.

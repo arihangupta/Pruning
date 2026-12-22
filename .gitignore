@@ -41,3 +41,6 @@ venv/
 # OS / editor / local tool settings
 .DS_Store
 .claude/settings.local.json
+
+# upload zip (scripts/tools/make_code_zip.py)
+dist/

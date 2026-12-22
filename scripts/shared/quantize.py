@@ -1,8 +1,10 @@
 """Reduced-precision variants for every fp32 source model (review Section 3.7).
 
 For each fp32 torch_eager source (baseline, baseline_ft, every pruned ratio, every KD student) build
-the variants in config.VARIANTS (+ config.TORCHAO_VARIANTS if config.BUILD_TORCHAO):
-    fp16, bf16 (torch_eager) | fp32, fp16, int8 (TensorRT) | fp32, int8 (torch_cpu) | int8/int4 (torchao)
+the variants in config.variants_for(family):
+    both families  fp16, bf16 (torch_eager) | fp32, fp16, int8 (TensorRT) | fp32, int8 (torch_cpu)
+    ViT            fp32 (compiled reference), int8, int4 (torchao)
+    ResNet-50      int4 (simulated: fake-quantized weights, accuracy only)
 Each variant is its own artifact; its compression energy = source chain energy + this step
 (calibration + conversion/engine build), measured inside shared.backends.build_variant.
 
@@ -20,8 +22,8 @@ from typing import Dict, List, Optional, Tuple
 from . import artifacts, backends, config
 
 
-def specs(only: Optional[List[str]] = None) -> List[Tuple[str, str, Optional[str]]]:
-    out = list(config.VARIANTS) + (list(config.TORCHAO_VARIANTS) if config.BUILD_TORCHAO else [])
+def specs(family: str, only: Optional[List[str]] = None) -> List[Tuple[str, str, Optional[str]]]:
+    out = config.variants_for(family)
     if only:   # e.g. ["fp16:torch_eager", "int8:tensorrt"]
         out = [s for s in out if f"{s[0]}:{s[1]}" in only or (s[2] and f"{s[2]}:{s[1]}" in only)]
     return out
@@ -32,7 +34,7 @@ def make_variants(src_dir, only: Optional[List[str]] = None, calib_n: Optional[i
     """Build (or reuse) every variant of one source. Returns (artifact dirs, status rows)."""
     src_meta = artifacts.read_meta(src_dir)
     dirs, status = [], []
-    for prec, backend, mode in specs(only):
+    for prec, backend, mode in specs(src_meta["arch"]["family"], only):
         row = {"source_model": src_meta["model_id"], "precision": prec, "requested_backend": backend,
                "torchao_mode": mode or ""}
         try:
@@ -63,7 +65,8 @@ def main(argv=None):
     ap.add_argument("--family", default="all", choices=["all", "cnn", "vit"])
     ap.add_argument("--models", nargs="+", default=None, help="exact fp32 source model ids")
     ap.add_argument("--variants", nargs="+", default=None, help="e.g. fp16:torch_eager int8:tensorrt int4wo:torchao_gpu")
-    ap.add_argument("--torchao", action="store_true", help="also build config.TORCHAO_VARIANTS")
+    ap.add_argument("--strict", action="store_true", help="exit 1 if any variant was skipped or fell back to another "
+                    "backend (run_all.py uses this on the GPU machine)")
     ap.add_argument("--no_eval", action="store_true", help="build only; skip the test-set result rows")
     ap.add_argument("--dry_run", action="store_true")
     a = ap.parse_args(argv)
@@ -71,21 +74,29 @@ def main(argv=None):
     if a.dry_run:
         mb, calib_n = config.DRY_RUN_BATCHES, 64
         config.enable_dry_run()
-    if a.torchao:
-        config.BUILD_TORCHAO = True
     energy.init_session(dry_run=a.dry_run)
     print(backends.describe_available())
     out = config.RESULTS_ROOT / "quantization"
     out.mkdir(parents=True, exist_ok=True)
+    bad = []
     for ds in a.datasets:
         rows, status = [], []
-        for m in artifacts.select(ds, a.family, a.models, fp32_sources_only=True):
+        sources = artifacts.select(ds, a.family, a.models, fp32_sources_only=True)
+        if a.models and not sources:
+            raise SystemExit(f"[quantize] no such fp32 source on {ds}: {a.models}")
+        for m in sources:
             print(f"[quantize] {m['model_id']}")
             dirs, st = make_variants(Path(m["_dir"]), a.variants, calib_n)
             status += st
             if not a.no_eval:
                 base = artifacts.read_meta(config.artifact_dir(ds, m.get("baseline_model") or m["model_id"]))
                 rows += [backends.result_row(d, base, mb) for d in dirs]
-        pd.DataFrame(status).to_csv(out / f"{ds}_variant_status.csv", index=False)
+        artifacts.merge_csv(pd.DataFrame(status), out / f"{ds}_variant_status.csv", ["source_model", "precision", "requested_backend"])
         if rows:
-            pd.DataFrame(rows).to_csv(out / f"{ds}_variants.csv", index=False)
+            artifacts.merge_csv(pd.DataFrame(rows), out / f"{ds}_variants.csv", ["model_id"])
+        bad += [(ds, s) for s in status if s["status"] == "error" or (a.strict and (s["status"] != "ok" or s.get("fallback_reason")))]
+    if bad:
+        print("FAILED variants:")
+        for ds, s in bad:
+            print(f"  {ds} {s['source_model']} {s['precision']}/{s['requested_backend']}: {s.get('reason') or s.get('fallback_reason')}")
+        raise SystemExit(1)

@@ -53,6 +53,8 @@ def radar_table(ds: str) -> pd.DataFrame:
         st = st[st["dataset"] == ds]
     rows = []
     for mid, m in metas.items():
+        if m["backend"] in config.ACCURACY_ONLY_BACKENDS:
+            continue
         cpu = m["backend"] == "torch_cpu"
         bs = FIG["radar_batch_size_cpu"] if cpu else FIG["radar_batch_size_gpu"]
 
@@ -66,7 +68,7 @@ def radar_table(ds: str) -> pd.DataFrame:
 
         s = st[st["model_id"] == mid] if not st.empty else st
         a = auc[auc["model_id"] == mid] if not auc.empty else auc
-        mem_col = f"peak_allocated_MB_bs{FIG['radar_batch_size_gpu']}"
+        mem_col = f"device_memory_MB_bs{FIG['radar_batch_size_gpu']}"
         rows.append({"model_id": mid, "source_arch": m["source_arch"], "family": results.family(m),
                      "method": results.method_of(m), "method_chain": m["method_chain"],
                      "base_chain": artifacts.base_chain(m["method_chain"]), "precision": m["precision"],

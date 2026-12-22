@@ -4,7 +4,8 @@
 main_results_<ds>.{csv,md}  one row per dataset x model (source arch x method chain x precision x backend x seed):
     accuracy and macro AUC with 95% CI (bootstrap_eval); delta macro AUC vs the matched baseline with CI and
     Holm p (and, for KD students, vs the student-architecture baseline); params, weight bytes, FLOPs (meta);
-    saturation throughput, throughput at the reference bs, bs=1 latency p50/p95, peak memory (efficiency_bench);
+    saturation throughput, throughput at the reference bs, bs=1 latency p50/p95, device memory (efficiency_bench);
+    target vs achieved prune ratio and the % of conv/linear weights really stored at each precision;
     energy per image (J, mean [95% CI]); compression energy; predictions to energy parity [95% CI] (parity_analysis).
     GPU rows use bs = config.PARITY['ref_batch_size_gpu'] (32), torch_cpu rows bs = ref_batch_size_cpu (8).
 methods_config.{csv,md}     every compression setting ACTUALLY USED, read from the models' meta.json where it is
@@ -42,6 +43,10 @@ def fmt_sci(p, lo=None, hi=None):
     if lo is not None and np.isfinite(lo):
         s += f" [{lo:.3g}, {hi:.3g}]" if np.isfinite(hi) else f" [{lo:.3g}, inf]"
     return s
+
+
+def rnd(v, d=3):
+    return round(float(v), d) if v is not None and np.isfinite(float(v)) else None
 
 
 def write(df: pd.DataFrame, name: str, out: Path):
@@ -86,7 +91,9 @@ def main_results(ds: str) -> pd.DataFrame:
     for mid, m in sorted(metas.items()):
         bs = config.PARITY["ref_batch_size_cpu"] if m["backend"] == "torch_cpu" else config.PARITY["ref_batch_size_gpu"]
         r = {"dataset": ds, "model_id": mid, "family": results.family(m), "source_arch": m["source_arch"],
-             "method_chain": m["method_chain"], "precision": m["precision"], "backend": m["backend"], "seed": m["seed"]}
+             "method_chain": m["method_chain"], "precision": m["precision"], "backend": m["backend"] + (" (accuracy only)" if m.get("simulated") else ""), "seed": m["seed"],
+             "target_prune_ratio": m.get("target_prune_ratio"), "achieved_unit_ratio": rnd(m.get("achieved_unit_ratio")),
+             "param_reduction_pct": rnd(m.get("param_reduction_pct"), 1), "accuracy_metric": results.accuracy_label(ds)}
         for label, metric in (("accuracy", acc_m), ("macro_auc", "auc_macro")):
             g = ci[(ci["model_id"] == mid) & (ci["metric"] == metric)] if not ci.empty else ci
             r[label] = fmt_ci(val(g, "point"), val(g, "ci_low"), val(g, "ci_high"))
@@ -97,14 +104,15 @@ def main_results(ds: str) -> pd.DataFrame:
                 g = pairs[(pairs["model_id"] == mid) & (pairs["metric"] == "auc_macro") & (pairs["reference_kind"] == "fp32_source")]
             r[col] = fmt_ci(val(g, "diff"), val(g, "ci_low"), val(g, "ci_high"))
             r[col.replace("delta", "p_holm")] = (f"{val(g, 'p_holm'):.3g}" if np.isfinite(val(g, "p_holm")) else "")
-        r.update(params=m.get("params"), weight_MB=round(m["weight_bytes"] / 2 ** 20, 2) if m.get("weight_bytes") else None,
+        r.update(params=m.get("params"), weight_MB=round(m["weight_bytes"] / 2 ** 20, 2) if m.get("weight_bytes") and not m.get("simulated") else None,
+                 weight_pct_by_precision=", ".join(f"{k} {v:.1f}%" for k, v in (m.get("weight_pct_by_precision") or {}).items()),
                  GFLOPs=round(m["flops"] / 1e9, 3) if m.get("flops") else None, bs=bs)
         r["saturation_throughput_img_s"] = fmt_sci(val(sel(sat, mid), "saturation_throughput_img_s_median"))
         r["saturation_bs"] = val(sel(sat, mid), "saturation_batch_size_median")
         r["throughput_img_s"] = fmt_sci(val(sel(ts, mid, batch_size=bs), "throughput_img_s_median"))
         g1 = sel(ts, mid, batch_size=1)
         r["latency_ms_p50"], r["latency_ms_p95"] = fmt_sci(val(g1, "latency_ms_p50_median")), fmt_sci(val(g1, "latency_ms_p95_median"))
-        r["peak_memory_MB_bs32"] = val(sel(st, mid), f"peak_allocated_MB_bs{config.PARITY['ref_batch_size_gpu']}")
+        r["device_memory_MB_bs32"] = val(sel(st, mid), f"device_memory_MB_bs{config.PARITY['ref_batch_size_gpu']}")
         ge = sel(es, mid, batch_size=bs)
         r["energy_per_image_J"] = fmt_sci(val(ge, "energy_per_image_J_mean"), val(ge, "energy_per_image_J_ci_low"),
                                           val(ge, "energy_per_image_J_ci_high"))
@@ -191,10 +199,44 @@ def precision_sweep() -> pd.DataFrame:
     a["cell"] = [fmt_ci(d, lo, hi) + ("" if ni else " (inferior)") if st == "ok" else "n/a"
                  for d, lo, hi, ni, st in zip(a["diff"], a["ci_low"], a["ci_high"], a.get("noninferior", True), a["status"])]
     piv = a.pivot_table(index=["dataset", "source_model"], columns="precision", values="cell", aggfunc="first").reset_index()
-    order = [p for p, _ in config.SWEEP if p in piv]
+    order = [c for c in ["fp32", "fp16", "bf16", "int8", "int4", "int4 (simulated)"] if c in piv]
     piv = piv[["dataset", "source_model"] + order]
     piv.columns = ["dataset", "source_model"] + [f"delta_auc_{p}" for p in order]
-    return piv.merge(sm[["dataset", "source_model", "most_aggressive_noninferior", "margin_auc"]], on=["dataset", "source_model"], how="left")
+    return piv.merge(sm[["dataset", "source_model", "most_aggressive_noninferior", "simulated_int4_noninferior", "margin_auc"]], on=["dataset", "source_model"], how="left")
+
+
+def isolation_tables() -> dict:
+    """Stage 11 in paper form: speedup and energy vs the fp32 baseline of the SAME backend, fixed overhead, saturation, what limits end to end."""
+    d = config.RESULTS_ROOT / "isolation"
+    r = results.read_csv(d / "ratios.csv")
+    if r.empty:
+        return {}
+    key = ["dataset", "backend", "model_id"]
+    big = r.groupby(key)["batch_size"].transform("max")
+    out = None
+    for tag, g in (("bs1", r[r["batch_size"] == 1]), ("largest_bs", r[r["batch_size"] == big])):
+        t = g[key + ["batch_size"]].copy()
+        for c in ("speedup", "energy_ratio"):
+            t[f"{c}_{tag}"] = [fmt_ci(p, lo, hi, 2) for p, lo, hi in zip(g[c], g[f"{c}_ci_low"], g[f"{c}_ci_high"])]
+        t = t.rename(columns={"batch_size": f"batch_{tag}"})
+        out = t if out is None else out.merge(t, on=key, how="outer")
+    info = r[key + ["source_arch", "method", "ratio", "achieved_unit_ratio", "precision", "baseline"]].drop_duplicates(key)
+    out = info.merge(out, on=key, how="left")
+    f = results.read_csv(d / "fits.csv")
+    if not f.empty:
+        f = f.copy()
+        f.loc[~f["fit_ok"].astype(bool), ["a_ms", "b_ms_per_image"]] = float("nan")          # a poor fit is not used
+        out = out.merge(f[key + ["a_ms", "b_ms_per_image", "fit_ok"]].rename(columns={"a_ms": "fixed_overhead_ms", "b_ms_per_image": "ms_per_image"}), on=key, how="left")
+    s = results.read_csv(d / "saturation.csv")
+    if not s.empty:
+        out = out.merge(s[key + ["not_saturated"]], on=key, how="left")
+    e = results.read_csv(d / "end_to_end.csv")
+    if not e.empty:
+        for p, g in e.groupby("pipeline"):
+            g = g.sort_values("batch_size").drop_duplicates(key, keep="last")
+            out = out.merge(g[key + ["end_to_end_speedup", "limited_by"]].rename(
+                columns={"end_to_end_speedup": f"end_to_end_speedup_{p}", "limited_by": f"limited_by_{p}"}), on=key, how="left")
+    return {"isolation_summary": out, "isolation_effects": results.read_csv(d / "effects.csv")}
 
 
 def main():
@@ -223,6 +265,10 @@ def main():
     if not ps.empty:
         write(ps, "precision_sweep", out)
         print(f"[tables] precision_sweep: {len(ps)} rows")
+    for name, t in isolation_tables().items():
+        if not t.empty:
+            write(t, name, out)
+            print(f"[tables] {name}: {len(t)} rows")
     print(f"[tables] -> {out}")
 
 

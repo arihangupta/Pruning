@@ -31,7 +31,7 @@ from pathlib import Path
 import pandas as pd
 import torch
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # scripts/
 from shared import artifacts, config, models  # noqa: E402
 
 CNN_LEGACY = {  # legacy filename method -> (new chain stem, precision)

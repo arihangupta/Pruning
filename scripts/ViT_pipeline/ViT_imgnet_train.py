@@ -33,12 +33,13 @@ def run(ds: str, arch_name: str, seed: int, max_batches, pretrained: bool = True
     model_id = artifacts.make_model_id(short, "baseline", "fp32", "torch_eager", seed)
     if (config.artifact_dir(ds, model_id) / artifacts.META).exists():
         print(f"skip {ds} {short} s{seed}: exists")
+        train.ensure_baseline_row(ds, model_id, max_batches)
         return
     print(f"\n=== {short} baseline: {ds} seed {seed} ===")
     di = data.info(ds)
     data.seed_everything(seed, deterministic=True)
     model, prov = models.create_timm_pretrained(arch_name, pretrained, di.num_classes, drop_path_rate=0.0)
-    model, hist, info = train.fit(model, ds, config.VIT_TRAIN_RECIPE, seed, DEVICE, max_batches, tag="baseline")
+    model, hist, info = train.fit(model, ds, config.VIT_TRAIN_RECIPE, seed, DEVICE, max_batches, tag="baseline", resume_key=model_id)
     train.save_baseline(model, models.arch_timm_vit(arch_name, di.num_classes), ds, short, seed, hist, info,
                         init="imagenet" if pretrained else "random", results_subdir="baselines",
                         max_batches=max_batches, extra_meta=prov)

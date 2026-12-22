@@ -3,6 +3,33 @@
 What changed relative to the original scripts (now in `legacy/`, byte-identical to the last commit
 before this work) and why. Section numbers refer to the review. What to rerun: [RERUN_PLAN.md](RERUN_PLAN.md).
 
+## AWS pipeline (latest)
+
+**Quantization**
+- TensorRT INT8 now uses explicit Q/DQ on every conv and linear layer (`shared/qdq.py`). The implicit calibrator is deprecated and leaves
+  some layers in FP32. `TRT["int8_mode"]="implicit"` restores it.
+- ResNet-50: torchao rows removed (it only quantizes the final layer). New `int4 (simulated)`: accuracy only, backend `simulated`, refused by
+  every speed, energy and parity output.
+- ViT: torchao int8/int4 plus an fp32 reference with the same compile mode. A skipped linear layer raises `LayerSkippedError`.
+- Every `meta.json` has `layer_precision`, `weight_pct_by_precision` and `config`. For TensorRT the precisions come from the engine inspector.
+- Test logits are stored next to each artifact, so results rows, bootstrap and sweep share one pass over the test set.
+
+**Pruning**: `shared/rounding.py` rounds ViT widths to 32 and ResNet-50 widths to 8, the same for pruning, pruning_kd and the KD student. Tables show the
+target ratio, achieved unit ratio and parameter reduction.
+
+**New:** `isolation_experiment.py` (stage 11), `run_all.py` + `runner/` (16 stages, state, error report, GPU check), `shared/resume.py` (epoch checkpoints),
+`setup_aws.sh`, `requirements-aws*.txt`, `tools/make_code_zip.py`, `tests/`, `AWS_RUN.md`.
+
+**Other:** TensorRT rows report real device memory. Energy summaries include memory-controller use and clocks. ChestMNIST accuracy is one metric
+everywhere, the mean per-label accuracy (MedMNIST's definition). One failing model no longer stops a benchmark: it is logged, the
+rest is measured, and the script exits with an error.
+
+**Choices to know about**
+- The isolation experiment uses the PathMNIST models only (`ISOLATION["datasets"]`): shapes are the same for every dataset except pruned ViTs.
+- INT8 TensorRT engines may run non-quantizable layers in FP16 (`TRT["int8_allow_fp16"]`).
+- If training is interrupted, the energy of the unfinished epoch is not counted. `meta.json` lists `resumed_at`.
+- TensorRT memory hardly depends on the batch size used, because an engine reserves memory for its maximum batch (256).
+
 ## Findings that invalidate legacy results
 
 1. **Layer4-only freezing bug: this invalidates ALL legacy CNN pruning and KD accuracy results**

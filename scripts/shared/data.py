@@ -170,7 +170,9 @@ def make_loader(name: str, split: str, batch_size: int, augment: str = "none", s
     return DataLoader(ds, batch_size=batch_size, shuffle=(split == "train") if shuffle is None else shuffle,
                       num_workers=num_workers, pin_memory=pin_memory and torch.cuda.is_available(),
                       worker_init_fn=_worker_init_fn, generator=g, drop_last=drop_last,
-                      persistent_workers=num_workers > 0)
+                      # fresh workers every epoch, seeded from the generator: a resumed run then draws the same
+                      # augmentations as an uninterrupted one
+                      persistent_workers=False)
 
 
 def make_loaders(name: str, batch_size: int, eval_batch_size: Optional[int] = None, augment_train: str = "none",

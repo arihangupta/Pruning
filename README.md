@@ -8,6 +8,19 @@ and ChestMNIST (14-label multi-label), all at 224×224.
 * What to rerun, in which order, how long it takes, and how to set up the AWS GPU instance: [RERUN_PLAN.md](RERUN_PLAN.md)
 * Methods text for the efficiency benchmark (draft for the paper): [methods_benchmark.md](methods_benchmark.md)
 
+## Run everything
+
+On AWS: follow [AWS_RUN.md](AWS_RUN.md). `scripts/run_all.py` runs all 16 stages unattended and can be stopped and resumed at any point.
+
+Test on a laptop without a GPU (random images, tiny models; the numbers mean nothing):
+
+```bash
+python -m pytest -q tests
+```
+```bash
+MEDCOMP_SYNTHETIC=1 MEDCOMP_TINY=1 MEDCOMP_ROOT=/tmp/medcomp_dry python scripts/run_all.py --dry_run
+```
+
 ## Folder structure
 
 ```

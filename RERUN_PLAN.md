@@ -1,5 +1,26 @@
 # RERUN PLAN
 
+> **How to run it now:** `scripts/run_all.py` runs every step below in order, unattended and resumable.
+> Commands to copy: [AWS_RUN.md](AWS_RUN.md). The per-step commands in sections 3-4 still work by hand.
+>
+> **Rough GPU-instance hours, one seed, one A10G with 8 vCPUs.** These are planning ranges from image counts, epoch limits (baselines and
+> KD stop early between 15 and 50 epochs) and assumed throughputs. Nothing has been measured on a GPU yet; `run_all.py --status` replaces
+> them with estimates from real job times.
+>
+> | stages | hours |
+> |---|---|
+> | 1-3 checks, download, caches | 1-3 |
+> | 4-5 baselines (4 ResNet-50 + 12 ViT) | 11-40 |
+> | 6-7 compression (40 CNN + 60 ViT models) | 22-60 |
+> | 8 engines, quantization, full-test-set evaluation of every variant (CPU variants dominate) | 12-40 |
+> | 9 protocol validation | 3-9 |
+> | 10 efficiency benchmark (504 unique signatures predicted) | 18-94, typical 34 |
+> | 11 isolation experiment (one dataset, 3 repeats) | 8-25 |
+> | 12-16 analysis | 1-6 |
+> | **total** | **about 75-280, most likely 110-170** |
+>
+> Seeds 42 43 44 repeat stages 4-8 and 12 three times. Stage 10 grows only by the newly shaped pruned ViTs.
+
 Everything is retrained and re-measured with the new pipeline on one AWS GPU instance. Legacy results stay
 where they are and are never overwritten; nothing in the new pipeline reads them.
 
@@ -147,7 +168,7 @@ every dataset.
 | | count |
 |---|---|
 | fp32 source models | 116 (29 per dataset) |
-| (dataset, variant) rows reported | **1,276** (1,160 stored artifacts + 116 `amp_fp16` runtime rows) |
+| (dataset, variant) rows reported | see `efficiency_bench.py --plan_from_config --plan` (now 1,260 rows, 504 signatures: 418 GPU + 86 CPU) |
 | unique shape signatures measured | **473**: 387 GPU (43 bodies × 9 GPU precision/backend pairs) + 86 CPU (43 × 2) |
 | of which need torchao | 86 (if torchao is not installed they are skipped: 387 → 301 GPU signatures) |
 | per-dataset overhead runs (fp32 baselines) | 16 (4 architectures × 4 datasets) |
