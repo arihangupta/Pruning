@@ -41,6 +41,8 @@ def create_timm_pretrained(name: str, pretrained: bool, num_classes: int, **kw):
     Returns (model, provenance dict for meta.json). timm < 0.9 has no tags: it loads its default
     checkpoint, which for tiny/small/base is the same augreg_in21k_ft_in1k weights."""
     import timm
+    if config.TINY_MODELS:
+        return tiny_vit(name, num_classes, **kw), {"timm_version": timm_version(), "pretrained_name": None, "pretrained_tag": "TINY TEST MODEL"}
     tag = config.VIT_PRETRAINED_TAG if pretrained else None
     full = name
     major_minor = tuple(int(x) for x in re.findall(r"\d+", timm_version())[:2] or (0, 0))
@@ -52,8 +54,14 @@ def create_timm_pretrained(name: str, pretrained: bool, num_classes: int, **kw):
     return model, {"timm_version": timm_version(), "pretrained_name": full if pretrained else None,
                    "pretrained_tag": used}
 
-RESNET50_PLANES = [64, 128, 256, 512]
-RESNET50_LAYERS = [3, 4, 6, 3]
+def tiny_vit(name: str, num_classes: int, **kw):
+    """MEDCOMP_TINY=1: same widths, 2 blocks, random weights (pipeline tests only)."""
+    import timm
+    return timm.create_model(name.split(".")[0], pretrained=False, num_classes=num_classes, depth=2, **kw)
+
+
+RESNET50_PLANES = [16, 32, 64, 128] if config.TINY_MODELS else [64, 128, 256, 512]
+RESNET50_LAYERS = [1, 1, 1, 1] if config.TINY_MODELS else [3, 4, 6, 3]
 
 
 # ---------------------------------------------------------------------------
@@ -128,6 +136,8 @@ class CustomResNet(nn.Module):
 
 def resnet50_imagenet(num_classes: int) -> CustomResNet:
     """ResNet-50 initialized from torchvision ImageNet weights with a new head."""
+    if config.TINY_MODELS:
+        return CustomResNet(RESNET50_PLANES, num_classes=num_classes, random_init=True)
     from torchvision import models
     tv = models.resnet50(weights=models.ResNet50_Weights.DEFAULT)
     m = CustomResNet(RESNET50_PLANES, num_classes=1000)
@@ -282,6 +292,8 @@ def build(arch: dict) -> nn.Module:
         return CustomResNet(arch.get("stage_planes", RESNET50_PLANES), num_classes=nc)
     if fam == "timm_vit":
         import timm
+        if config.TINY_MODELS:
+            return tiny_vit(arch["timm_name"], nc)
         return timm.create_model(arch["timm_name"], pretrained=False, num_classes=nc)
     if fam == "deploy_vit":
         return DeployVisionTransformer(

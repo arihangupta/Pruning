@@ -23,7 +23,11 @@ def eff_dir() -> Path:
 
 
 def read_csv(path: Path) -> pd.DataFrame:
-    return pd.read_csv(path) if Path(path).exists() else pd.DataFrame()
+    """Missing file, or one written from an empty table (no header at all): an empty DataFrame."""
+    try:
+        return pd.read_csv(path) if Path(path).exists() else pd.DataFrame()
+    except pd.errors.EmptyDataError:
+        return pd.DataFrame()
 
 
 def metas(dataset: str) -> Dict[str, dict]:
@@ -111,4 +115,10 @@ def bootstrap_metric(dataset: str, metric: str) -> pd.DataFrame:
 
 
 def accuracy_metric(dataset: str) -> str:
-    return "exact_match_acc" if dataset in config.MULTI_LABEL_DATASETS else "accuracy"
+    from .metrics import HEADLINE_ACCURACY
+    return HEADLINE_ACCURACY["multilabel" if dataset in config.MULTI_LABEL_DATASETS else "multiclass"]
+
+
+def accuracy_label(dataset: str) -> str:
+    from .metrics import ACCURACY_LABEL
+    return ACCURACY_LABEL[accuracy_metric(dataset)]

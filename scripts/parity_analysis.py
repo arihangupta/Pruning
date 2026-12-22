@@ -46,6 +46,8 @@ def parity_rows(ds: str) -> list:
     nb = config.PARITY["n_boot"]
     rows = []
     for mid, m in sorted(metas.items()):
+        if m["backend"] in config.ACCURACY_ONLY_BACKENDS:   # simulated int4 has no energy
+            continue
         ref = results.reference_id(m, metas)
         if ref == mid or mid not in by_model:          # the reference itself, or not benchmarked
             continue

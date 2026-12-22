@@ -4,8 +4,8 @@ knowledge distillation into smaller ViTs, the extra-fine-tuning control, and red
 variants of every result (shared/quantize.py).
 
 Methods (chains in model ids):
-    pruning<r>        Taylor-scored gates on heads / MLP units / embedding dims, exactly floor(r*n) units
-                      per component removed, physically smaller DeployVisionTransformer, recovery epochs
+    pruning<r>        Taylor-scored gates on heads / MLP units / embedding dims: global ranking per
+                      component, kept count per layer rounded to multiples of 32 (whole heads, >= 1), physically smaller DeployVisionTransformer, recovery epochs
     kd-<student>      student timm ViT (init config.KD_STUDENT_INIT['vit']) distilled from the teacher;
                       single KD setting config.KD shared with the CNN pipeline (alpha_distill, T,
                       multilabel loss). --legacy_kd = old ViT values, *_repro roots only.
@@ -27,6 +27,7 @@ Outputs:
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import sys
 from functools import partial
@@ -39,15 +40,20 @@ import torch.nn.functional as F
 import torch.optim as optim
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from shared import artifacts, backends, config, data, energy, kd, metrics, models, quantize  # noqa: E402
+from shared import artifacts, backends, config, data, energy, kd, metrics, models, quantize, resume  # noqa: E402
+from shared.rounding import round_width  # noqa: E402
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 VIT_CFG = {"vit_tiny_patch16_224": dict(embed_dim=192, depth=12, num_heads=3),
            "vit_small_patch16_224": dict(embed_dim=384, depth=12, num_heads=6),
            "vit_base_patch16_224": dict(embed_dim=768, depth=12, num_heads=12)}
+if config.TINY_MODELS:
+    for _c in VIT_CFG.values():
+        _c["depth"] = 2
 MAX_BATCHES = None                   # --dry_run
 CALIB_N = None                       # smaller PTQ calibration set in --dry_run
 VARIANTS_ONLY = None                 # --variants: subset of config.VARIANTS, e.g. fp16:torch_eager
+FP32_ONLY = False                    # --fp32_only: variants are built later (run_all.py stage 8)
 KD_SETTINGS = kd.settings("vit")     # --legacy_kd switches to config.KD_LEGACY['vit']
 
 
@@ -203,26 +209,45 @@ def collect_importance(model, loader, multi_label, max_batches):
     return groups, {g: [s / max(steps, 1) for s in ss] for g, ss in scores.items()}
 
 
+def rounding_multiples() -> dict:
+    m = config.WIDTH_MULTIPLE["vit"]
+    return {"embed": m, "mlp": m, "attn": None}      # None: whole heads, at least one per layer
+
+
+def layer_keep_counts(flat, sizes, ratio, multiple):
+    """Units kept per layer: rank ALL units of a component type globally, drop the floor(ratio * n) lowest, count
+    the survivors of each layer, then round that count (whole heads: at least 1)."""
+    k = int(len(flat) * ratio)
+    keep = torch.ones_like(flat, dtype=torch.bool)
+    keep[torch.argsort(flat, stable=True)[:k]] = False
+    raw = [int(p.sum()) for p in keep.split(sizes)]
+    return raw, [max(1, c) if multiple is None else round_width(c, n, multiple) for c, n in zip(raw, sizes)]
+
+
 def prune_gates(groups, scores, ratio):
-    """Zero exactly floor(ratio * n) lowest-scoring units per component type (legacy code used
-    `<= sorted[k]`, which zeroed k+1 units plus ties)."""
+    """Zero the pruned gates. Global importance ranking -> rounded count per layer -> each layer keeps its
+    highest-scoring units. Returns target/achieved numbers per component type."""
     out = {}
     with torch.no_grad():
         for g, ms in groups.items():
+            sizes = [m.weight.numel() for m in ms]
             flat = torch.cat([s.flatten() for s in scores[g]])
-            k = int(len(flat) * ratio)
-            if k == 0:
-                continue
-            order = torch.argsort(flat)[:k]
-            mask = torch.ones_like(flat, dtype=torch.bool)
-            mask[order] = False
-            pos = 0
-            for m in ms:
-                n = m.weight.numel()
-                m.weight[~mask[pos:pos + n]] = 0.0
-                pos += n
-            out[g] = {"units": int(len(flat)), "pruned": k}
+            raw, counts = layer_keep_counts(flat, sizes, ratio, rounding_multiples()[g])
+            for m, s, c in zip(ms, scores[g], counts):
+                w = torch.zeros_like(m.weight)
+                w[torch.argsort(s.flatten(), descending=True, stable=True)[:c]] = 1.0
+                m.weight.copy_(w)
+            out[g] = {"units": int(sum(sizes)), "pruned": int(sum(sizes) - sum(counts)), "kept_per_layer": counts,
+                      "kept_per_layer_before_rounding": raw}
     return out
+
+
+def achieved(pinfo):
+    """Achieved unit ratios after rounding (per component type and over all units)."""
+    names = {"attn": "heads", "mlp": "mlp_units", "embed": "embedding_dims"}
+    return {"width_multiple": config.WIDTH_MULTIPLE["vit"],
+            "achieved_unit_ratio": sum(p["pruned"] for p in pinfo.values()) / sum(p["units"] for p in pinfo.values()),
+            "achieved_unit_ratios": {names[g]: p["pruned"] / p["units"] for g, p in pinfo.items()}}
 
 
 def to_deploy(g: GatedVisionTransformer, num_classes):
@@ -326,29 +351,27 @@ def val_metrics(model, ds, selection, tag):
     return r.metrics
 
 
-def train_select(model, ds, epochs, epoch_fn, ledger, selection, tag, diag, patience=None):
-    """One window per epoch; select on validation macro AUC (outside windows); early stop."""
-    best, best_state, best_ep, bad = -math.inf, None, -1, 0
-    for ep in range(epochs):
-        with ledger.step(f"{tag}_ep{ep}"):
-            epoch_fn()
-        vm = val_metrics(model, ds, selection, f"{tag}_ep{ep}")
-        diag.append({"stage": f"{tag}_ep{ep}", **metrics.prefixed(vm, "val_")})
-        if vm[config.SELECTION_METRIC] > best:
-            best, best_ep, bad = vm[config.SELECTION_METRIC], ep, 0
-            best_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
-        else:
-            bad += 1
-            if patience and bad >= patience:
-                break
-    model.load_state_dict(best_state)
-    return model, best_ep
+def train_select(model, ds, epochs, epoch_fn, ledger, selection, tag, diag, opt, sched, loader, ckpt, patience=None):
+    """One window per epoch; select on validation macro AUC (outside windows); early stop. Resumable."""
+    return resume.train_epochs(model, epochs=epochs, epoch_fn=lambda ep: epoch_fn(),
+                               val_fn=lambda ep: val_metrics(model, ds, selection, f"{tag}_ep{ep}"), opt=opt, sched=sched,
+                               ledger=ledger, selection=selection, tag=tag, log=diag, loader=loader, ckpt=ckpt, patience=patience)
+
+
+def fresh_start(ds, target, seed, **settings):
+    """Same seed and a new loader for every model (results do not depend on what else ran in this process),
+    plus the model's resume checkpoint."""
+    data.seed_everything(seed, deterministic=True)
+    loader = data.make_loader(ds, "train", config.VIT_ONESHOT["batch_size"], augment="vit_standard", shuffle=True, seed=seed,
+                              num_workers=0 if MAX_BATCHES else 4)
+    ckpt = resume.Checkpoint(ds, target.name, dict(settings, seed=seed, max_batches=MAX_BATCHES, epochs=config.DRY_RUN_EPOCHS if MAX_BATCHES else None))
+    return loader, ckpt
 
 
 # ---------------------------------------------------------------------------
 # Methods
 # ---------------------------------------------------------------------------
-def run_pruning(arch_name, base_dir, base_meta, ds, ratio, seed, train_loader, rows, diag):
+def run_pruning(arch_name, base_dir, base_meta, ds, ratio, seed, rows, diag):
     chain = f"pruning{ratio:g}"
     target = config.artifact_dir(ds, artifacts.make_model_id(short(arch_name), chain, "fp32", "torch_eager", seed))
     if (target / artifacts.META).exists():
@@ -356,39 +379,54 @@ def run_pruning(arch_name, base_dir, base_meta, ds, ratio, seed, train_loader, r
         rows.append(backends.result_row(target, base_meta, MAX_BATCHES))
         return target
     cfg, di = config.VIT_ONESHOT, data.info(ds)
-    # ---- setup outside windows: weights already on disk, gated model built from them
-    sd = artifacts.load_state_dict(base_dir / "weights.pt")
-    gated = gated_from_baseline(arch_name, di.num_classes, sd).to(DEVICE)
+    train_loader, ckpt = fresh_start(ds, target, seed, oneshot=cfg, ratio=ratio, width=config.WIDTH_MULTIPLE["vit"])
     ledger = energy.CompressionLedger(f"{ds}:{short(arch_name)}:{chain}")
     selection = energy.CompressionLedger(f"{ds}:{short(arch_name)}:{chain}:selection")
     mdiag = []
-    with ledger.step("importance_prune_convert"):
-        groups, scores = collect_importance(gated, lim(train_loader), di.multi_label,
-                                            MAX_BATCHES or cfg["importance_batches"])
-        pinfo = prune_gates(groups, scores, ratio)
-        model, arch = to_deploy(gated, di.num_classes)
-        model = model.to(DEVICE)
-    del gated
-    vm = val_metrics(model, ds, selection, "post_prune")
-    mdiag.append({"stage": "post_prune", **metrics.prefixed(vm, "val_")})
-    epochs = 1 if MAX_BATCHES else cfg["recovery_epochs"]
+    st = ckpt.load("prune")
+    if st is not None:           # pruning already done: rebuild the pruned model, do not rank again
+        info = json.loads(st["info"])
+        arch, pinfo, logs = info["arch"], info["pinfo"], json.loads(st["logs"])
+        ledger.steps[:], selection.steps[:], mdiag[:] = logs["ledger"], logs["selection"], logs["log"]
+        model = models.build(arch).to(DEVICE)
+        model.load_state_dict(st["model"])
+        resume.set_rng_state(st["rng"], train_loader)
+        print("  [prune] already done, not repeated", flush=True)
+    else:
+        # ---- setup outside windows: weights already on disk, gated model built from them
+        sd = artifacts.load_state_dict(base_dir / "weights.pt")
+        gated = gated_from_baseline(arch_name, di.num_classes, sd).to(DEVICE)
+        with ledger.step("importance_prune_convert"):
+            groups, scores = collect_importance(gated, lim(train_loader), di.multi_label,
+                                                MAX_BATCHES or cfg["importance_batches"])
+            pinfo = prune_gates(groups, scores, ratio)
+            model, arch = to_deploy(gated, di.num_classes)
+            model = model.to(DEVICE)
+        del gated
+        vm = val_metrics(model, ds, selection, "post_prune")
+        mdiag.append({"stage": "post_prune", **metrics.prefixed(vm, "val_")})
+        ckpt.save("prune", {"model": resume._cpu(model.state_dict()), "info": json.dumps({"arch": arch, "pinfo": pinfo}),
+                            "rng": resume.rng_state(train_loader),
+                            "logs": resume.pack_logs(ledger=ledger.steps, selection=selection.steps, log=mdiag)})
+        print(f"  [progress] pruned: {json.dumps(pinfo)}", flush=True)
+    epochs = config.DRY_RUN_EPOCHS if MAX_BATCHES else cfg["recovery_epochs"]
     opt = optim.AdamW(model.parameters(), lr=cfg["recovery_lr"], weight_decay=cfg["weight_decay"])
     steps = epochs * (MAX_BATCHES or len(train_loader))
     sched = optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps, eta_min=cfg["min_lr"])
     model, best_ep = train_select(model, ds, epochs,
                                   lambda: recovery_epoch(model, train_loader, opt, sched, di.multi_label),
-                                  ledger, selection, "recovery", mdiag)
+                                  ledger, selection, "recovery", mdiag, opt, sched, train_loader, ckpt)
     # ---- outside windows: measure + save + evaluate
     meta = artifacts.new_meta(
         dataset=ds, arch=arch, source_arch=short(arch_name), method_chain=chain, precision="fp32",
         backend="torch_eager", seed=seed, source_model=base_meta["model_id"], baseline_model=base_meta["model_id"],
         target_prune_ratio=ratio, pruning_algorithm="vit_oneshot_taylor_gates", pruned_units=pinfo,
-        selected_recovery_epoch=best_ep, **artifacts.measured_fields(model.cpu(), base_meta["params"]))
-    _finish(meta, ledger, selection, model, ds, mdiag, diag, rows, base_meta)
+        selected_recovery_epoch=best_ep, resumed_at=ckpt.resumed_at, **achieved(pinfo), **artifacts.measured_fields(model.cpu(), base_meta["params"]))
+    _finish(meta, ledger, selection, model, ds, mdiag, diag, rows, base_meta, ckpt)
     return config.artifact_dir(ds, meta["model_id"])
 
 
-def run_kd(teacher_name, student_name, teacher_dir, teacher_meta, ds, seed, train_loader, rows, diag):
+def run_kd(teacher_name, student_name, teacher_dir, teacher_meta, ds, seed, rows, diag):
     chain = f"kd-{short(student_name)}" + ("" if KD_SETTINGS["settings"] == "unified" else "-legacykd")
     target = config.artifact_dir(ds, artifacts.make_model_id(short(teacher_name), chain, "fp32", "torch_eager", seed))
     if (target / artifacts.META).exists():
@@ -399,20 +437,21 @@ def run_kd(teacher_name, student_name, teacher_dir, teacher_meta, ds, seed, trai
     init = config.KD_STUDENT_INIT["vit"]
     if init not in ("imagenet", "random"):
         raise ValueError(f"KD_STUDENT_INIT['vit'] must be 'imagenet' or 'random', not {init!r}")
+    train_loader, ckpt = fresh_start(ds, target, seed, vit_kd=cfg, kd=KD_SETTINGS, init=init)
     # ---- setup outside windows (pretrained download / weight loading)
     teacher = backends.build_module(teacher_meta, artifacts.load_state_dict(teacher_dir / "weights.pt")).to(DEVICE).eval()
     student, init_prov = models.create_timm_pretrained(student_name, init == "imagenet", di.num_classes)
     student = student.to(DEVICE)
     ledger = energy.CompressionLedger(f"{ds}:{chain}")
     selection = energy.CompressionLedger(f"{ds}:{chain}:selection")
-    epochs = 1 if MAX_BATCHES else cfg["epochs"]
+    epochs = config.DRY_RUN_EPOCHS if MAX_BATCHES else cfg["epochs"]
     opt = optim.AdamW(student.parameters(), lr=cfg["lr"], weight_decay=cfg["weight_decay"])
     nb = MAX_BATCHES or len(train_loader)
     sched = warmup_cosine(opt, epochs * nb, cfg["warmup_epochs"] * nb, cfg["min_lr"] / cfg["lr"])
     mdiag = []
     student, best_ep = train_select(student, ds, epochs,
                                     lambda: kd_epoch(student, teacher, train_loader, opt, sched, di.multi_label),
-                                    ledger, selection, "kd", mdiag, patience=cfg["early_stop_patience"])
+                                    ledger, selection, "kd", mdiag, opt, sched, train_loader, ckpt, patience=cfg["early_stop_patience"])
     del teacher
     meta = artifacts.new_meta(
         dataset=ds, arch=models.arch_timm_vit(student_name, di.num_classes), source_arch=short(teacher_name),
@@ -421,14 +460,14 @@ def run_kd(teacher_name, student_name, teacher_dir, teacher_meta, ds, seed, trai
         teacher_model=teacher_meta["model_id"], student_init=init, student_init_weights=init_prov,
         student_baseline_model=artifacts.make_model_id(short(student_name), "baseline", "fp32", "torch_eager", seed),
         kd={**KD_SETTINGS, "epochs": epochs, "lr": cfg["lr"]},
-        selected_epoch=best_ep, **artifacts.measured_fields(student.cpu(), teacher_meta["params"]))
+        selected_epoch=best_ep, resumed_at=ckpt.resumed_at, **artifacts.measured_fields(student.cpu(), teacher_meta["params"]))
     artifacts.save_trainstate(ds, meta["model_id"], {"optimizer": opt.state_dict(), "lr_scheduler": sched.state_dict(),
                                                      "selected_epoch": best_ep})
-    _finish(meta, ledger, selection, student, ds, mdiag, diag, rows, teacher_meta)
+    _finish(meta, ledger, selection, student, ds, mdiag, diag, rows, teacher_meta, ckpt)
     return config.artifact_dir(ds, meta["model_id"])
 
 
-def run_extra_ft(arch_name, base_dir, base_meta, ds, seed, train_loader, rows, diag):
+def run_extra_ft(arch_name, base_dir, base_meta, ds, seed, rows, diag):
     """Section 3.2 control: the baseline fine-tuned for the pruning pipeline's recovery budget."""
     chain = "baseline_ft"
     target = config.artifact_dir(ds, artifacts.make_model_id(short(arch_name), chain, "fp32", "torch_eager", seed))
@@ -439,7 +478,8 @@ def run_extra_ft(arch_name, base_dir, base_meta, ds, seed, train_loader, rows, d
     cfg, di = config.VIT_ONESHOT, data.info(ds)
     e = config.EXTRA_FT["vit"]["epochs"]
     n_ep = cfg["recovery_epochs"] if e == "auto" else int(e)
-    epochs, lr = (1 if MAX_BATCHES else n_ep), config.EXTRA_FT["vit"]["lr"]
+    epochs, lr = (config.DRY_RUN_EPOCHS if MAX_BATCHES else n_ep), config.EXTRA_FT["vit"]["lr"]
+    train_loader, ckpt = fresh_start(ds, target, seed, oneshot=cfg, ft_epochs=n_ep, lr=lr)
     model = backends.build_module(base_meta, artifacts.load_state_dict(base_dir / "weights.pt")).to(DEVICE)
     ledger = energy.CompressionLedger(f"{ds}:{short(arch_name)}:{chain}")
     selection = energy.CompressionLedger(f"{ds}:{short(arch_name)}:{chain}:selection")
@@ -449,17 +489,17 @@ def run_extra_ft(arch_name, base_dir, base_meta, ds, seed, train_loader, rows, d
     mdiag = []
     model, best_ep = train_select(model, ds, epochs,
                                   lambda: recovery_epoch(model, train_loader, opt, sched, di.multi_label),
-                                  ledger, selection, "extra_ft", mdiag)
+                                  ledger, selection, "extra_ft", mdiag, opt, sched, train_loader, ckpt)
     meta = artifacts.new_meta(
         dataset=ds, arch=base_meta["arch"], source_arch=short(arch_name), method_chain=chain, precision="fp32",
         backend="torch_eager", seed=seed, source_model=base_meta["model_id"], baseline_model=base_meta["model_id"],
-        finetune=dict(epochs=epochs, lr=lr), selected_finetune_epoch=best_ep,
+        finetune=dict(epochs=epochs, lr=lr), selected_finetune_epoch=best_ep, resumed_at=ckpt.resumed_at,
         **artifacts.measured_fields(model.cpu(), base_meta["params"]))
-    _finish(meta, ledger, selection, model, ds, mdiag, diag, rows, base_meta)
+    _finish(meta, ledger, selection, model, ds, mdiag, diag, rows, base_meta, ckpt)
     return config.artifact_dir(ds, meta["model_id"])
 
 
-def _finish(meta, ledger, selection, model, ds, mdiag, diag, rows, base_meta):
+def _finish(meta, ledger, selection, model, ds, mdiag, diag, rows, base_meta, ckpt):
     method = meta["method_chain"]
     backends.add_step(meta, method, ledger)
     sel = selection.totals()
@@ -470,6 +510,7 @@ def _finish(meta, ledger, selection, model, ds, mdiag, diag, rows, base_meta):
     if config.COUNT_VALIDATION_IN_COMPRESSION_ENERGY:
         backends.add_step(meta, f"{method}_selection_eval", selection)
     artifacts.save_torch_artifact(model.cpu(), meta)
+    ckpt.clear()
     for r in mdiag:
         diag.append({"dataset": ds, "model_id": meta["model_id"], **r})
     rows.append(backends.result_row(config.artifact_dir(ds, meta["model_id"]), base_meta, MAX_BATCHES))
@@ -478,55 +519,55 @@ def _finish(meta, ledger, selection, model, ds, mdiag, diag, rows, base_meta):
 
 
 def precision_variants(src_dir, base_meta, rows, status):
+    if FP32_ONLY:
+        return
     dirs, st = quantize.make_variants(src_dir, only=VARIANTS_ONLY, calib_n=CALIB_N)
     status += st
     rows += [backends.result_row(d, base_meta, MAX_BATCHES) for d in dirs]
 
 
-def process_dataset(ds, seed, archs, ratios, kd_pairs, extra_ft=True):
+def process_dataset(ds, seed, archs, ratios, kd_pairs, extra_ft=True, pruning=True):
     print(f"\n===================== {ds.upper()} (seed {seed}) =====================")
     out = config.RESULTS_ROOT / "vit_compression"
     config.assert_new_output_path(out)
     out.mkdir(parents=True, exist_ok=True)
-    data.seed_everything(seed, deterministic=True)
-    bs = config.VIT_ONESHOT["batch_size"]
-    train_loader = data.make_loader(ds, "train", bs, augment="vit_standard", shuffle=True, seed=seed,
-                                    num_workers=0 if MAX_BATCHES else 4)
     rows, diag, bases, status = [], [], {}, []
     for a in sorted(set(archs) | {x for p in kd_pairs for x in p}):
         d = artifacts.find_baseline(ds, short(a), seed)
         if d is None:
-            print(f"  no baseline for {a} on {ds} under {config.MODELS_ROOT} (run ViT_imgnet_train.py first)")
-            continue
+            raise FileNotFoundError(f"no {short(a)} baseline for {ds} seed {seed} under {config.MODELS_ROOT}: "
+                                    "run ViT_imgnet_train.py first")
         m = artifacts.read_meta(d); m["_dir"] = str(d)
         bases[a] = (d, m)
-        rows.append(backends.result_row(d, m, MAX_BATCHES))
+        if not FP32_ONLY:                    # ViT_imgnet_train.py already evaluated the baselines
+            rows.append(backends.result_row(d, m, MAX_BATCHES))
         precision_variants(d, m, rows, status)
     for a in archs:
         if a not in bases:
             continue
         if extra_ft:
             print(f"\n--- baseline_ft {short(a)} ---")
-            d = run_extra_ft(a, *bases[a], ds, seed, train_loader, rows, diag)
+            d = run_extra_ft(a, *bases[a], ds, seed, rows, diag)
             precision_variants(d, bases[a][1], rows, status)
-        for ratio in ratios:
+        for ratio in ratios if pruning else []:
             print(f"\n--- pruning {short(a)} @ {ratio} ---")
-            d = run_pruning(a, *bases[a], ds, ratio, seed, train_loader, rows, diag)
+            d = run_pruning(a, *bases[a], ds, ratio, seed, rows, diag)
             precision_variants(d, bases[a][1], rows, status)
     for t, s in kd_pairs:
         if t not in bases:
             continue
         print(f"\n--- KD {short(t)} -> {short(s)} ---")
-        d = run_kd(t, s, *bases[t], ds, seed, train_loader, rows, diag)
+        d = run_kd(t, s, *bases[t], ds, seed, rows, diag)
         precision_variants(d, bases[t][1], rows, status)
-    pd.DataFrame(rows).to_csv(out / f"{ds}_compression_s{seed}.csv", index=False)
-    pd.DataFrame(diag).to_csv(out / f"{ds}_diagnostics_s{seed}.csv", index=False)
-    pd.DataFrame(status).to_csv(out / f"{ds}_variant_status_s{seed}.csv", index=False)
+    artifacts.merge_csv(pd.DataFrame(rows), out / f"{ds}_compression_s{seed}.csv", ["model_id"])
+    artifacts.merge_csv(pd.DataFrame(diag), out / f"{ds}_diagnostics_s{seed}.csv", ["model_id"])
+    artifacts.merge_csv(pd.DataFrame(status), out / f"{ds}_variant_status_s{seed}.csv",
+                        ["source_model", "precision", "requested_backend"])
     print(f"Saved {out / f'{ds}_compression_s{seed}.csv'}")
 
 
 def main():
-    global MAX_BATCHES, CALIB_N, KD_SETTINGS, VARIANTS_ONLY
+    global MAX_BATCHES, CALIB_N, KD_SETTINGS, VARIANTS_ONLY, FP32_ONLY
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--datasets", nargs="+", default=config.DATASETS)
     ap.add_argument("--archs", nargs="+", default=config.VIT_ARCHS, help="timm names or tiny/small/base; KD pairs "
@@ -537,11 +578,16 @@ def main():
     ap.add_argument("--no_extra_ft", action="store_true", help="skip the baseline_ft control")
     ap.add_argument("--variants", nargs="+", default=None,
                     help="build only these variants (default: all of config.VARIANTS), e.g. fp16:torch_eager int8:tensorrt")
+    ap.add_argument("--fp32_only", action="store_true", help="only the compressed fp32 models; variants are built later "
+                    "by quantize.py (how run_all.py runs it)")
+    ap.add_argument("--no_pruning", action="store_true")
+    ap.add_argument("--kd_pairs", nargs="+", default=None, metavar="TEACHER:STUDENT",
+                    help="only these pairs, e.g. small:tiny (default: every config pair with both archs listed)")
     ap.add_argument("--legacy_kd", action="store_true",
                     help="LEGACY REPRODUCTION: old ViT KD values (config.KD_LEGACY['vit']); outputs to *_repro roots")
     ap.add_argument("--dry_run", action="store_true")
     args = ap.parse_args()
-    VARIANTS_ONLY = args.variants
+    VARIANTS_ONLY, FP32_ONLY = args.variants, args.fp32_only
     if args.legacy_kd:
         KD_SETTINGS = kd.settings("vit", legacy=True)
         config.enable_repro()
@@ -551,11 +597,18 @@ def main():
     energy.init_session(dry_run=args.dry_run)
     args.archs = [models.resolve_vit_arch(x) for x in args.archs]   # accept 'small' or 'vit_small_patch16_224'
     kd_pairs = [] if args.no_kd else [p for p in config.VIT_KD_PAIRS if p[0] in args.archs and p[1] in args.archs]
+    if args.kd_pairs:
+        want = [tuple(models.resolve_vit_arch(x) for x in p.split(":")) for p in args.kd_pairs]
+        unknown = [p for p in want if p not in config.VIT_KD_PAIRS]
+        if unknown:
+            sys.exit(f"not in config.VIT_KD_PAIRS: {unknown}")
+        kd_pairs = want
     failures = []
     for seed in args.seeds:
         for ds in args.datasets:
             try:
-                process_dataset(ds, seed, args.archs, args.ratios, kd_pairs, extra_ft=not args.no_extra_ft)
+                process_dataset(ds, seed, args.archs, args.ratios, kd_pairs, extra_ft=not args.no_extra_ft,
+                                pruning=not args.no_pruning)
             except Exception as e:  # noqa: BLE001
                 import traceback
                 traceback.print_exc()

@@ -205,7 +205,15 @@ def _smi(args):
     return subprocess.run(["sudo", "-n", "nvidia-smi"] + args, capture_output=True, text=True, timeout=30)
 
 
+def exit_on_sigterm():
+    """Turn a normal stop (SIGTERM, closed terminal) into SystemExit, so that `finally` blocks restore the clocks."""
+    import signal
+    for s in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(s, lambda *_: sys.exit(143))
+
+
 def lock_clocks() -> dict:
+    exit_on_sigterm()
     try:
         q = subprocess.run(["nvidia-smi", "--query-gpu=clocks.max.sm", "--format=csv,noheader,nounits", "-i", "0"],
                            capture_output=True, text=True, timeout=30)
@@ -258,6 +266,7 @@ def all_metas(datasets):
     metas = []
     for ds in datasets:
         metas += artifacts.list_metas(ds)
+    metas = [m for m in metas if m["backend"] not in config.ACCURACY_ONLY_BACKENDS]   # simulated int4: never timed
     if not torch.cuda.is_available():     # local testing: GPU-only backends cannot load here
         metas = [m for m in metas if m["backend"] in ("torch_cpu", "torch_eager")]
     return metas
@@ -410,6 +419,17 @@ def measure_static(lm, sig: str) -> dict:
                 r[f"peak_activation_MB_bs{bs}"] = (torch.cuda.max_memory_allocated(lm.device) - base) / 2 ** 20
                 r[f"peak_allocated_MB_bs{bs}"] = torch.cuda.max_memory_allocated(lm.device) / 2 ** 20
                 r[f"memory_reserved_MB_bs{bs}"] = torch.cuda.memory_reserved(lm.device) / 2 ** 20
+                if lm.backend_name == "tensorrt":
+                    # TensorRT allocates outside PyTorch: PyTorch's peak would only show the input tensor. The
+                    # engine reserves activations for max_batch, so this hardly depends on bs.
+                    trt_b = lm._fn.device_memory_bytes()
+                    r[f"trt_memory_MB_bs{bs}"] = trt_b / 2 ** 20
+                    r[f"device_memory_MB_bs{bs}"] = (trt_b + torch.cuda.max_memory_allocated(lm.device)) / 2 ** 20
+                    r["memory_source"] = "TensorRT allocations (NVML-level delta) + PyTorch input/output tensors"
+                    r[f"peak_activation_MB_bs{bs}"] = r[f"peak_allocated_MB_bs{bs}"] = math.nan
+                else:
+                    r[f"device_memory_MB_bs{bs}"] = r[f"peak_allocated_MB_bs{bs}"]
+                    r["memory_source"] = "PyTorch peak allocated"
                 del x
             except Exception as e:  # noqa: BLE001
                 if not is_oom(e):
@@ -564,6 +584,15 @@ def load_lm(row):
     return backends.load(row["measured_dir"], precision=row["run_precision"])
 
 
+def log_error(kind: str, row, e: Exception):
+    import traceback
+    print(f"  FAILED {kind} {row['model_id']} ({row['dataset']}):\n{traceback.format_exc()}", flush=True)
+    write_row("errors", {"kind": kind, "model_id": row["model_id"], "dataset": row["dataset"], "signature": row["signature"],
+                         "run_id": os.environ.get("MEDCOMP_BENCH_RUN", ""), "error": repr(e)[:500]})
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
 def worker_static(args):
     t = variant_table(args.datasets, write=False)
     done = done_units()
@@ -572,11 +601,12 @@ def worker_static(args):
             continue
         try:
             lm = load_lm(row)
+            write_row("static", measure_static(lm, row["signature"]))
+            del lm
         except backends.BackendUnavailable as e:
             print(f"  skip {row['measured_model_id']}: {e}")
-            continue
-        write_row("static", measure_static(lm, row["signature"]))
-        del lm
+        except Exception as e:  # noqa: BLE001 - one broken model must not stop the other measurements
+            log_error("static", row, e)
 
 
 def worker_repeat(args, rep: int, env: dict):
@@ -607,34 +637,45 @@ def worker_repeat(args, rep: int, env: dict):
         except backends.BackendUnavailable as e:
             print(f"  skip {row['model_id']}: {e}")
             continue
-        if sess.maybe_refresh_idle(CFG["idle_refresh_min"]):
-            _log_idle(rep, logged)
-        cool = sess.cooldown(CFG["cooldown_delta_C"], CFG["cooldown_cap_s"]) if lm.device.type == "cuda" else {}
-        base = {**lm.row_fields(), "signature": sig, "measured_on_dataset": lm.meta["dataset"],
-                "measured_model_id": lm.model_id, "rep": rep, "order": pos, "protocol": STATE["protocol"],
-                **env_cols, "idle_gpu_W": sess.idle_gpu_W, "idle_cpu_W": sess.idle_cpu_W, **cool}
-        print(f"[rep {rep}] {pos + 1}/{len(order)} {kind} {lm.model_id} ({row['dataset']})", flush=True)
-        if kind == "overhead":
-            write_row("overhead", {**overhead_row(lm, row["dataset"], rep, base), "unit": key})
-        else:
-            bench_signature(lm, sig, rep, base, done)
-            pk = unit_key(sig, "profile", CFG["profile_bs"], 0)
-            if rep == 0 and lm.device.type == "cuda" and pk not in done and not args.timing_energy_only:
-                try:
-                    tr = out_dir() / "traces" / f"{sig.replace(':', '_')}_bs{CFG['profile_bs']}.json"
-                    write_row("profile", {**base, "unit": pk, **gpu_busy_fraction(lm, CFG["profile_bs"],
-                                                                                CFG["profile_batches"], tr)})
-                except Exception as e:  # noqa: BLE001
-                    write_row("profile", {**base, "unit": pk, "profile_error": repr(e)[:200]})
-        del lm
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        except Exception as e:  # noqa: BLE001
+            log_error(kind, row, e)
+            continue
+        try:
+            if sess.maybe_refresh_idle(CFG["idle_refresh_min"]):
+                _log_idle(rep, logged)
+            cool = sess.cooldown(CFG["cooldown_delta_C"], CFG["cooldown_cap_s"]) if lm.device.type == "cuda" else {}
+            base = {**lm.row_fields(), "signature": sig, "measured_on_dataset": lm.meta["dataset"],
+                    "measured_model_id": lm.model_id, "rep": rep, "order": pos, "protocol": STATE["protocol"],
+                    **env_cols, "idle_gpu_W": sess.idle_gpu_W, "idle_cpu_W": sess.idle_cpu_W, **cool}
+            print(f"[rep {rep}] {pos + 1}/{len(order)} [progress] {kind} {lm.model_id} ({row['dataset']})", flush=True)
+            if kind == "overhead":
+                write_row("overhead", {**overhead_row(lm, row["dataset"], rep, base), "unit": key})
+            else:
+                bench_signature(lm, sig, rep, base, done)
+                pk = unit_key(sig, "profile", CFG["profile_bs"], 0)
+                if rep == 0 and lm.device.type == "cuda" and pk not in done and not args.timing_energy_only:
+                    try:
+                        tr = out_dir() / "traces" / f"{sig.replace(':', '_')}_bs{CFG['profile_bs']}.json"
+                        write_row("profile", {**base, "unit": pk, **gpu_busy_fraction(lm, CFG["profile_bs"],
+                                                                                    CFG["profile_batches"], tr)})
+                    except Exception as e:  # noqa: BLE001
+                        write_row("profile", {**base, "unit": pk, "profile_error": repr(e)[:200]})
+        except Exception as e:  # noqa: BLE001 - logged; the run ends with a nonzero exit code
+            log_error(kind, row, e)
+        finally:
+            del lm
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
     _log_idle(rep, logged)
 
 
 # ---------------------------------------------------------------------------
 # Analysis: CV check, mapping to every (dataset, variant), summaries
 # ---------------------------------------------------------------------------
+# memory-controller utilization, clocks, temperature and power during each energy window
+TELEMETRY_COLS = [f"telem_{c}_{a}" for c, aggs in (("mem_bw_util_pct", ("mean", "max")), ("gpu_util_pct", ("mean",)),
+    ("sm_clock_MHz", ("mean", "min")), ("mem_clock_MHz", ("mean", "min")), ("temp_C", ("mean", "max")),
+    ("power_W", ("mean",))) for a in aggs] + ["throttled_frac"]
 GROUP = ["dataset", "model_id", "compiled", "threads", "batch_size"]   # model ids repeat across datasets
 
 
@@ -693,6 +734,8 @@ def summarize(df: pd.DataFrame, value_cols, group=GROUP) -> pd.DataFrame:
     keep = ["source_arch", "method_chain", "base_chain", "precision", "backend", "device", "seed", "signature",
             "measured_on_dataset", "measured_model_id"]
     out = []
+    if df.empty:
+        return pd.DataFrame()
     for key, g in df.groupby(group, dropna=False):
         r = dict(zip(group, key))
         for c in keep:
@@ -840,7 +883,8 @@ def analyze(datasets):
     if not e.empty:
         e = e[e["energy_per_image_J"].notna()] if "energy_per_image_J" in e else e
         summarize(e, ["energy_per_image_J", "energy_per_image_J_raw", "throughput_img_s", "window_s",
-                      "energy_ci_halfwidth_rel", "cc_energy_kWh", "cc_gCO2", "cc_carbon_intensity_g_per_kWh"]
+                      "energy_ci_halfwidth_rel", "cc_energy_kWh", "cc_gCO2", "cc_carbon_intensity_g_per_kWh",
+                      *[c for c in TELEMETRY_COLS if c in e]]
                   ).to_csv(d / "energy_summary.csv", index=False)
         for ds, g in e.groupby("dataset"):
             dm = {mid: m for (dd, mid), m in metas.items() if dd == ds}
@@ -917,15 +961,12 @@ def estimate_hours(n_gpu_sig: int, n_cpu_sig: int, n_overhead: int, cfg: dict, r
 def planned_table() -> pd.DataFrame:
     """The variant list implied by config (before any model exists), with PREDICTED signatures:
     ResNet-50 baseline/baseline_ft share one body; CNN pruning, pruning_kd and kd at one ratio share one body
-    in every dataset (floor(ratio * width) channels per stage, data-independent); ViT baseline/baseline_ft
+    in every dataset (shared/rounding.py widths per stage, data-independent); ViT baseline/baseline_ft
     share the architecture's body and a KD student shares its student architecture's body; ViT pruning keeps
-    a data-dependent number of units per layer, so each (dataset, arch, ratio, seed) is its own body.
+    a data-dependent number of units per layer (rounded, so a few shapes may coincide), so each (dataset, arch, ratio, seed) is its own body.
     After --prepare, signatures.csv (computed from real shapes) replaces this prediction."""
     short = lambda a: a.replace("_patch16_224", "")  # noqa: E731
     variants = [("fp32", "torch_eager", "fp32")] + [(p, "torch_eager", "fp32") for p in CFG["eager_runtime_modes"]]
-    variants += [(p, b, p) for p, b, _ in config.VARIANTS]
-    if config.BUILD_TORCHAO:
-        variants += [(p, b, p) for p, b, _ in config.TORCHAO_VARIANTS]
     rows = []
     for ds in config.DATASETS:
         for seed in config.TRAIN_SEEDS:
@@ -938,7 +979,8 @@ def planned_table() -> pd.DataFrame:
                 src += [("vit", s, f"pruning{r:g}", f"{s}_p{r:g}_{ds}_s{seed}") for r in config.PRUNE_RATIOS]
             src += [("vit", short(t), f"kd-{short(st)}", short(st)) for t, st in config.VIT_KD_PAIRS]
             for fam, arch, chain, body in src:
-                for run_p, be, stored in variants:
+                fv = variants + [(p, b, p) for p, b, _ in config.variants_for(fam) if b not in config.ACCURACY_ONLY_BACKENDS]
+                for run_p, be, stored in fv:
                     rows.append({"dataset": ds, "model_id": artifacts.make_model_id(arch, chain, stored, be, seed),
                                  "run_precision": run_p, "precision": stored, "backend": be, "family": fam,
                                  "method_chain": chain, "signature": f"{body}:{run_p}:{be}"})
@@ -992,6 +1034,7 @@ def main():
     ap.add_argument("--allow_shared", action="store_true", help="run even if other processes use the GPU")
     ap.add_argument("--lock_clocks", action="store_true", help="persistence mode + nvidia-smi -lgc (sudo -n)")
     ap.add_argument("--prepare", action="store_true", help="build all variants + signatures.csv, then exit")
+    ap.add_argument("--signatures_only", action="store_true", help="write signatures.csv for the variants that exist, then exit")
     ap.add_argument("--plan", action="store_true", help="print variant/signature counts and GPU-hour estimate")
     ap.add_argument("--plan_from_config", action="store_true", help="--plan from config, ignoring signatures.csv")
     ap.add_argument("--analyze_only", action="store_true")
@@ -1033,11 +1076,18 @@ def main():
         return
     if args.prepare:
         return prepare(args.datasets)
+    if args.signatures_only:
+        t = variant_table(args.datasets)
+        print(f"[signatures] {len(t)} rows, {t['signature'].nunique() if not t.empty else 0} unique -> {out_dir() / 'signatures.csv'}")
+        return None
     if args.plan:
         return plan(args.datasets, args.plan_from_config)
     if args.analyze_only:
         return analyze(args.datasets)
 
+    os.environ["MEDCOMP_BENCH_RUN"] = f"{int(time.time())}-{os.getpid()}"     # inherited by the workers
+    if os.environ.get("MEDCOMP_FAIL_BENCH"):      # local test hook: prove that a benchmark failure repeats nothing else
+        sys.exit("[efficiency] forced failure (MEDCOMP_FAIL_BENCH is set)")
     procs, err = other_gpu_processes()
     if procs and not args.allow_shared:
         sys.exit(f"Other processes are using the GPU {procs}; stop them or pass --allow_shared")
@@ -1075,6 +1125,12 @@ def main():
         if clock.get("clocks_locked"):
             unlock_clocks()
     analyze(args.datasets)
+    er = read_kind("errors")
+    if not er.empty:
+        er = er[er["run_id"].fillna("") == os.environ["MEDCOMP_BENCH_RUN"]]
+    if len(er):
+        sys.exit(f"[efficiency] {len(er)} measurements failed; everything else was measured and kept. "
+                 f"Failed: {sorted(set(er['model_id']))[:10]}")
 
 
 if __name__ == "__main__":

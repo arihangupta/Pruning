@@ -50,7 +50,10 @@ def stats(name: str):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--datasets", nargs="+", default=config.DATASETS)
+    ap.add_argument("--dry_run", action="store_true")
     a = ap.parse_args()
+    if a.dry_run:
+        config.enable_dry_run()
     rows, counts = [], []
     for n in a.datasets:
         r, c = stats(n)

@@ -3,7 +3,8 @@
 
 For each fp32 torch_eager source (baseline, baseline_ft, each pruned ratio, each KD student) walk
 config.SWEEP: fp32 -> fp16 -> bf16 (torch_eager) -> int8 (TensorRT; torch_cpu INT8 if TensorRT is not
-installed) -> int4 (torchao, where supported). Missing variants are built with shared/quantize.py
+installed) -> int4 (ViT: torchao;
+ResNet-50: simulated per-channel int4 weights, accuracy only). Missing variants are built with shared/quantize.py
 (existing ones are reused). Each step is evaluated through its real backend (shared/bootstrap.py, the
 same cached predictions bootstrap_eval.py uses) and compared with the fp32 source by paired bootstrap:
 delta macro AUC / accuracy with 95% CIs.
@@ -26,7 +27,7 @@ import numpy as np
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from shared import artifacts, backends, bootstrap, config, energy, quantize  # noqa: E402
+from shared import artifacts, bootstrap, config, energy, quantize  # noqa: E402
 
 
 def find_variant(metas_by_chain, src, prec, backend):
@@ -71,24 +72,25 @@ def main():
             for prec, backend in config.SWEEP[1:]:
                 mode = "int4wo" if backend == "torchao_gpu" else None
                 wanted.append(f"{mode}:{backend}" if mode else f"{prec}:{backend}")
-            if any(b == "torchao_gpu" for _, b in config.SWEEP) and backends.available()["torchao_gpu"]["ok"]:
-                config.BUILD_TORCHAO = True
             for s in sources:
                 quantize.make_variants(Path(s["_dir"]), only=wanted, calib_n=calib_n)
         by_chain = {}
         for m in artifacts.list_metas(ds):
             by_chain.setdefault((m["source_arch"], artifacts.base_chain(m["method_chain"]), m["seed"]), []).append(m)
         for s in sources:
-            steps = [(p, b, find_variant(by_chain, s, p, b)) for p, b in config.SWEEP]
+            fam = {(p, b) for p, b, _ in config.variants_for(s["arch"]["family"])} | {("fp32", "torch_eager")}
+            steps = [(p, b, find_variant(by_chain, s, p, b)) for p, b in config.SWEEP if (p, b) in fam]
             present = [m for _, _, m in steps if m is not None]
             bootstrap.ensure_preds(present, boot_dir, nb, mb, boot_dir / f"{ds}_status.csv")
             zs = bootstrap.preds_path(boot_dir, ds, s["model_id"])
             if not zs.exists():
                 continue
             z0 = np.load(zs)
-            best, chain = "fp32", []
+            best, chain, sim_ni = "fp32", [], None
             for i, (prec, backend, m) in enumerate(steps):
-                base = {"dataset": ds, "source_model": s["model_id"], "step": i, "precision": prec,
+                simulated = backend in config.ACCURACY_ONLY_BACKENDS
+                prec = f"{prec} (simulated)" if simulated else prec
+                base = {"dataset": ds, "source_model": s["model_id"], "step": i, "precision": prec, "simulated": simulated,
                         "requested_backend": backend}
                 if m is None or not bootstrap.preds_path(boot_dir, ds, m["model_id"]).exists():
                     rows.append({**base, "status": "unavailable"})
@@ -103,11 +105,13 @@ def main():
                         ni = bool(r["ci_low"] > -a.margin) if i else True
                         r["noninferior"] = ni
                     rows.append(r)
-                if ni and i:
+                if simulated:                       # a what-if, never the recommended deployable precision
+                    sim_ni = ni
+                elif ni and i:
                     best = f"{prec}:{m['backend']}"
                 chain.append(f"{prec}:{'NI' if ni else 'inferior'}")
             summary.append({"dataset": ds, "source_model": s["model_id"], "margin_auc": a.margin,
-                            "most_aggressive_noninferior": best, "sweep": " -> ".join(chain)})
+                            "most_aggressive_noninferior": best, "simulated_int4_noninferior": sim_ni, "sweep": " -> ".join(chain)})
     pd.DataFrame(rows).to_csv(out / "sweep.csv", index=False)
     pd.DataFrame(summary).to_csv(out / "sweep_summary.csv", index=False)
     print(pd.DataFrame(summary).to_string(index=False) if summary else "no sources found")

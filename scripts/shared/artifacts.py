@@ -58,7 +58,7 @@ def parse_model_id(model_id: str) -> Dict[str, object]:
             "seed": int(seed.lstrip("s"))}
 
 
-PRECISION_STEP_RE = re.compile(r"^(fp32|fp16|amp_fp16|bf16|int8|int4)(wo|da)?$")
+PRECISION_STEP_RE = re.compile(r"^(fp32|fp16|amp_fp16|bf16|int8|int4)(wo|da|sim)?$")
 
 
 def base_chain(method_chain: str) -> str:
@@ -158,8 +158,12 @@ def git_commit() -> str:
     try:
         return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=os.path.dirname(__file__),
                                        stderr=subprocess.DEVNULL).decode().strip()
-    except Exception:  # noqa: BLE001
-        return "unknown"
+    except Exception:  # noqa: BLE001 - not a git checkout: the code zip carries the commit it was made from
+        try:
+            v = json.loads((config.REPO_ROOT / "CODE_VERSION.json").read_text())
+            return v["git_commit"] + ("+local-changes:" + v["code_sha"] if v.get("dirty") else "")
+        except Exception:  # noqa: BLE001
+            return "unknown"
 
 
 REQUIRED_META = ["model_id", "dataset", "arch", "source_arch", "source_model", "method_chain", "precision",
@@ -181,6 +185,7 @@ def new_meta(*, dataset: str, arch: dict, source_arch: str, method_chain: str, p
         "compression_steps": [],
         "created": _dt.datetime.now().isoformat(timespec="seconds"), "git_commit": git_commit(),
         "torch_version": torch.__version__, "timm_version": _timm_version(),
+        "config": config.as_dict(),
     }
     meta.update(extra)
     return meta
@@ -204,11 +209,64 @@ def _json_default(o):
     return str(o)
 
 
+def atomic_text(path, text: str) -> Path:
+    """Write to a temporary file, flush to disk, rename. A crash leaves the old file or the new one."""
+    path = Path(path)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    with open(tmp, "w") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    return path
+
+
+def atomic_bytes(path, blob: bytes) -> Path:
+    path = Path(path)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    with open(tmp, "wb") as f:
+        f.write(blob)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    return path
+
+
+def atomic_torch_save(obj, path) -> Path:
+    path = Path(path)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    with open(tmp, "wb") as f:
+        torch.save(obj, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    return path
+
+
+def atomic_csv(df, path) -> Path:
+    return atomic_text(path, df.to_csv(index=False))
+
+
+def merge_csv(df, path, keys) -> Path:
+    """Replace the rows of `path` that have the same keys as `df`, keep all others. Lets many small jobs
+    share one per-dataset table without overwriting each other's rows."""
+    import pandas as pd
+    path = Path(path)
+    if path.exists() and path.stat().st_size and not df.empty:
+        old = pd.read_csv(path)
+        ks = [k for k in keys if k in old and k in df]
+        new = set(map(tuple, df[ks].astype(str).values))
+        df = pd.concat([old[[t not in new for t in map(tuple, old[ks].astype(str).values)]], df], ignore_index=True)
+    elif df.empty and path.exists():
+        return path
+    return atomic_csv(df, path)
+
+
 def write_meta(d: Path, meta: Dict[str, object]) -> None:
     missing = [k for k in REQUIRED_META if k not in meta]
     if missing:
         raise ValueError(f"meta.json missing required fields: {missing}")
-    (Path(d) / META).write_text(json.dumps(meta, indent=2, default=_json_default, sort_keys=False))
+    atomic_text(Path(d) / META, json.dumps(meta, indent=2, default=_json_default, sort_keys=False))
 
 
 def read_meta(d) -> Dict[str, object]:
@@ -228,12 +286,15 @@ def save_torch_artifact(model: nn.Module, meta: Dict[str, object], d: Optional[P
     """Weights-only save (state_dict in the stored dtype) + meta.json. Never saves optimizer state."""
     d = prepare_dir(d or config.artifact_dir(meta["dataset"], meta["model_id"]), overwrite)
     sd = {k: v.detach().cpu() for k, v in model.state_dict().items()}
-    torch.save(sd, d / WEIGHTS)
+    atomic_torch_save(sd, d / WEIGHTS)
     meta = dict(meta)
     meta.setdefault("params", count_params(model))
     meta["weight_bytes"] = weight_bytes(sd)
     meta["file_bytes"] = (d / WEIGHTS).stat().st_size
     meta["files"] = {"weights": WEIGHTS}
+    if "layer_precision" not in meta:
+        from . import precision
+        meta.update(precision.torch_report(model))
     write_meta(d, meta)
     return d
 
@@ -248,8 +309,7 @@ def save_trainstate(dataset: str, model_id: str, state: Dict[str, object]) -> Pa
     p = config.trainstate_path(dataset, model_id)
     config.assert_new_output_path(p)
     p.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(state, p)
-    return p
+    return atomic_torch_save(state, p)
 
 
 def iter_artifacts(dataset: Optional[str] = None, root: Optional[Path] = None) -> Iterable[Path]:

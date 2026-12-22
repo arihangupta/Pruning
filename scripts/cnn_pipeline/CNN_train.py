@@ -32,12 +32,13 @@ def run(ds: str, seed: int, recipe_name: str, max_batches):
     model_id = artifacts.make_model_id("resnet50", "baseline", "fp32", "torch_eager", seed)
     if (config.artifact_dir(ds, model_id) / artifacts.META).exists():
         print(f"skip {ds} s{seed}: {model_id} exists")
+        train.ensure_baseline_row(ds, model_id, max_batches)
         return
     print(f"\n=== ResNet-50 baseline: {ds} seed {seed} recipe {recipe_name} ===")
     di = data.info(ds)
     data.seed_everything(seed, deterministic=True)
     model = models.resnet50_imagenet(di.num_classes)        # ImageNet download: outside any window
-    model, hist, info = train.fit(model, ds, recipe_name, seed, DEVICE, max_batches, tag="baseline")
+    model, hist, info = train.fit(model, ds, recipe_name, seed, DEVICE, max_batches, tag="baseline", resume_key=model_id)
     train.save_baseline(model, models.arch_resnet(di.num_classes, models.infer_stage_planes(model.state_dict())), ds, "resnet50", seed, hist, info,
                         init="imagenet", results_subdir="baselines", max_batches=max_batches)
 

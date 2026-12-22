@@ -1,3 +1,6 @@
+# On AWS use setup_aws.sh, which installs the exact versions in requirements-aws.txt and
+# requirements-aws-tensorrt.txt. This file is only for other machines.
+#
 # Optional GPU backends. Each one fails gracefully if missing: the variant is skipped (or falls back as
 # described in CHANGES.md) and the backend actually used is recorded in every results row.
 #
@@ -9,6 +12,6 @@
 tensorrt>=8.6
 onnx>=1.14
 
-# torchao (weight-only int8 / int4 on GPU; set BUILD_TORCHAO=True in config.py or use quantize.py --torchao).
+# torchao (weight-only int8 / int4 of the ViTs on GPU).
 # Needs torch >= 2.3; versions must be paired (torchao 0.x supports a narrow torch range).
 torchao>=0.5

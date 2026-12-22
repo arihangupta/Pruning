@@ -62,7 +62,13 @@ def download(name: str, raw_dir: Path) -> tuple:
         return dst, url, md5
     print(f"  [{name}] downloading {url}")
     tmp = dst.with_suffix(".part")
-    urllib.request.urlretrieve(url, tmp)
+    last = [0.0]
+
+    def hook(blocks, size, total):
+        if time.time() - last[0] > 30:
+            last[0] = time.time()
+            print(f"  [progress] {name}: downloaded {blocks * size / 1e9:.1f} of {total / 1e9:.1f} GB", flush=True)
+    urllib.request.urlretrieve(url, tmp, hook)
     got = md5sum(tmp)
     if got != md5:
         tmp.unlink()
@@ -139,13 +145,22 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--datasets", nargs="+", default=config.DATASETS)
     ap.add_argument("--keep_npz", action="store_true", help="keep the downloaded npz (needed by verify_medmnist_copies.py)")
+    ap.add_argument("--dry_run", action="store_true", help="download nothing; only check that the arrays can be read")
     args = ap.parse_args()
+    if args.dry_run:
+        from shared import data
+        for name in args.datasets:
+            print(f"  [{name}] " + ", ".join(f"{s}={len(data.load_split_arrays(name, s)[1])}" for s in config.SPLITS)
+                  + (" (synthetic)" if data._source_fingerprint(name) == "synthetic" else ""))
+        return
     config.assert_new_output_path(config.DATA_ROOT)
     man_path = config.DATA_ROOT / "manifest.json"
     manifest = json.loads(man_path.read_text()) if man_path.exists() else {}
     for name in args.datasets:
         manifest[name] = build(name, args.keep_npz)
-        man_path.write_text(json.dumps(manifest, indent=2))
+        tmp = man_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(manifest, indent=2))
+        tmp.replace(man_path)
         print(f"  [{name}] " + ", ".join(f"{s}={manifest[name]['splits'][s]['images']['shape'][0]}" for s in config.SPLITS))
     print(f"manifest: {man_path}")
 

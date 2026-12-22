@@ -33,16 +33,18 @@ used plus `requested_backend` / `fallback_reason`.
 from __future__ import annotations
 
 import copy
+import hashlib
 import io
 import json
 import warnings
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
+import numpy as np
 import torch
 import torch.nn as nn
 
-from . import artifacts, config, models
+from . import artifacts, config, models, precision as prec_mod
 
 from .artifacts import base_chain  # noqa: E402  (single definition)
 
@@ -60,7 +62,8 @@ def available() -> Dict[str, Dict[str, object]]:
     out = {"torch_eager": {"ok": torch.cuda.is_available(), "version": torch.__version__,
                            "reason": "" if torch.cuda.is_available() else "CUDA not available"},
            "torch_cpu": {"ok": True, "version": torch.__version__,
-                         "quantized_engines": list(torch.backends.quantized.supported_engines)}}
+                         "quantized_engines": list(torch.backends.quantized.supported_engines)},
+           "simulated": {"ok": True, "version": torch.__version__, "reason": "accuracy only"}}
     try:
         import tensorrt as trt
         out["tensorrt"] = {"ok": torch.cuda.is_available(), "version": trt.__version__,
@@ -160,8 +163,13 @@ def load(artifact_dir, precision: Optional[str] = None, device=None) -> LoadedMo
     if prec != meta["precision"] and not (backend == "torch_eager" and meta["precision"] == "fp32" and prec == "amp_fp16"):
         raise ValueError(f"{meta['model_id']}: cannot load stored {meta['precision']} as {prec}; build a "
                          f"{prec} artifact instead (sizes are always measured in the stored dtype)")
+    # torch.compile'd torchao models need the "high" matmul setting torchao recommends; it is process-wide, so
+    # every other backend resets it. Otherwise fp32 eager timings would depend on what was loaded before.
+    torch.set_float32_matmul_precision("high" if backend == "torchao_gpu" else "highest")
     if backend == "torch_eager":
         return _load_eager(d, meta, prec, device)
+    if backend == "simulated":
+        return _load_simulated(d, meta, device)
     if backend == "torch_cpu":
         return _load_cpu(d, meta)
     if backend == "tensorrt":
@@ -192,6 +200,13 @@ def _load_eager(d: Path, meta, prec: str, device) -> LoadedModel:
                        meta=meta, module=module, autocast=(prec == "amp_fp16"))
 
 
+def _load_simulated(d: Path, meta, device) -> LoadedModel:
+    device = torch.device(device) if device else _default_device("torch_eager")
+    module = build_module(meta, artifacts.load_state_dict(d / meta["files"]["weights"])).to(device).eval()
+    return LoadedModel(module, backend_name="simulated", precision=meta["precision"], device=device,
+                       input_dtype=torch.float32, meta=meta, module=module)
+
+
 # ---------------------------------------------------------------------------
 # torch_eager builders
 # ---------------------------------------------------------------------------
@@ -216,7 +231,7 @@ def derived_meta(source_meta: Dict[str, object], precision: str, backend: str, s
     m = artifacts.new_meta(dataset=keep["dataset"], arch=keep["arch"], source_arch=keep["source_arch"],
                            method_chain=chain, precision=precision, backend=backend, seed=keep["seed"],
                            source_model=keep["model_id"])
-    for k in ("student_init", "target_prune_ratio", "params", "flops", "flops_tool", "param_reduction_pct", "baseline_model",
+    for k in ("student_init", "target_prune_ratio", "achieved_unit_ratio", "achieved_unit_ratios", "width_multiple", "params", "flops", "flops_tool", "param_reduction_pct", "baseline_model",
               "teacher_model", "student_baseline_model", "kd", "pruning_algorithm"):
         if k in keep:
             m[k] = keep[k]
@@ -335,9 +350,11 @@ def _vit_linear_static(m: nn.Module, calib, engine: str) -> nn.Module:
 def save_cpu_artifact(module_cpu: nn.Module, ts, meta: Dict[str, object], overwrite: bool = False) -> Path:
     """TorchScript (traced + frozen, produced by _trace_freeze) artifact for torch_cpu fp32 or int8."""
     d = artifacts.prepare_dir(config.artifact_dir(meta["dataset"], meta["model_id"]), overwrite)
-    ts.save(str(d / "model.ts"))
+    ts.save(str(d / "model.ts.tmp"))
+    (d / "model.ts.tmp").replace(d / "model.ts")
     meta = dict(meta)
     meta["weight_bytes"] = artifacts.weight_bytes(module_cpu.state_dict())
+    meta.update(prec_mod.torch_report(module_cpu))
     meta["file_bytes"] = (d / "model.ts").stat().st_size
     meta["files"] = {"torchscript": "model.ts"}
     meta["backend_version"] = f"torch {torch.__version__} / quantized engine {torch.backends.quantized.engine}"
@@ -433,7 +450,18 @@ def build_trt_engine(model_fp32: nn.Module, precision: str,
         raise BackendUnavailable("TensorRT needs CUDA")
     if precision not in ("fp32", "fp16", "int8"):
         raise ValueError(precision)
-    files: Dict[str, bytes] = {"model.onnx": export_onnx(model_fp32)}
+    explicit = precision == "int8" and config.TRT["int8_mode"] == "explicit"
+    if precision == "int8" and not calib_batches:
+        raise ValueError("INT8 engine needs calibration batches from the TRAINING split")
+    cinfo = None
+    if explicit:
+        from . import qdq
+        q = qdq.insert(copy.deepcopy(model_fp32).to(calib_batches[0].device))
+        cinfo = {**qdq.calibrate(q, calib_batches), "calib_batch_size": len(calib_batches[0])}
+        files: Dict[str, bytes] = {"model.onnx": export_onnx(q)}
+        del q
+    else:
+        files = {"model.onnx": export_onnx(model_fp32)}
     logger = trt.Logger(trt.Logger.WARNING)
     builder = trt.Builder(logger)
     flags = 0
@@ -445,6 +473,8 @@ def build_trt_engine(model_fp32: nn.Module, precision: str,
         errs = [str(parser.get_error(i)) for i in range(parser.num_errors)]
         raise RuntimeError(f"ONNX parse failed: {errs}")
     cfg = builder.create_builder_config()
+    if hasattr(cfg, "profiling_verbosity"):      # per-layer precisions for the engine inspector
+        cfg.profiling_verbosity = trt.ProfilingVerbosity.DETAILED
     cfg.set_memory_pool_limit(trt.MemoryPoolType.WORKSPACE, int(config.TRT["workspace_gb"] * (1 << 30)))
     s = config.IMG_SIZE
     prof = builder.create_optimization_profile()
@@ -457,18 +487,18 @@ def build_trt_engine(model_fp32: nn.Module, precision: str,
     if precision == "fp16":
         cfg.set_flag(trt.BuilderFlag.FP16)
     if precision == "int8":
-        if not calib_batches:
-            raise ValueError("INT8 engine needs calibration batches from the TRAINING split")
         cfg.set_flag(trt.BuilderFlag.INT8)
         if config.TRT.get("int8_allow_fp16", True):
-            cfg.set_flag(trt.BuilderFlag.FP16)   # layers TRT cannot run in INT8 may use FP16 instead of FP32
-        calib, cinfo = _make_calibrator(trt, calib_batches, files)
-        cfg.int8_calibrator = calib
-        cprof = builder.create_optimization_profile()
-        bs = cinfo["calib_batch_size"]
-        cprof.set_shape("input", (bs, 3, s, s), (bs, 3, s, s), (bs, 3, s, s))
-        cfg.set_calibration_profile(cprof)
+            cfg.set_flag(trt.BuilderFlag.FP16)   # layers without Q/DQ (LayerNorm, softmax, ...) may use FP16
+        if not explicit:
+            calib, cinfo = _make_calibrator(trt, calib_batches, files)
+            cfg.int8_calibrator = calib
+            cprof = builder.create_optimization_profile()
+            bs = cinfo["calib_batch_size"]
+            cprof.set_shape("input", (bs, 3, s, s), (bs, 3, s, s), (bs, 3, s, s))
+            cfg.set_calibration_profile(cprof)
         info["calibration"] = cinfo
+        info["trt_int8_mode"] = config.TRT["int8_mode"]
         info["int8_allow_fp16"] = bool(config.TRT.get("int8_allow_fp16", True))
     ser = builder.build_serialized_network(network, cfg)
     if ser is None:
@@ -478,25 +508,42 @@ def build_trt_engine(model_fp32: nn.Module, precision: str,
     return files, info
 
 
-def nominal_weight_bytes(model_fp32: nn.Module, precision: str) -> int:
-    """Nominal weight bytes of an engine: conv/linear weights at the target precision, all other
-    tensors at fp32 (int8) or the target precision (fp16/fp32). Engines also report engine_bytes."""
-    per = {"fp32": 4, "fp16": 2, "int8": 1}[precision]
-    other = 4 if precision == "int8" else per
-    total = 0
-    for mod in model_fp32.modules():
-        for name, p in list(mod.named_parameters(recurse=False)) + list(mod.named_buffers(recurse=False)):
-            if name == "num_batches_tracked":
-                continue
-            is_w = isinstance(mod, (nn.Conv2d, nn.Linear)) and name == "weight"
-            total += p.numel() * (per if is_w else other)
-    return int(total)
+def inspect_trt_engine(engine_bytes: bytes, batch_size: Optional[int] = None) -> str:
+    """JSON text of the engine inspector for a concrete input shape (with dynamic shapes the inspector only
+    reports formats once an execution context has a shape)."""
+    trt = _trt()
+    engine = trt.Runtime(trt.Logger(trt.Logger.WARNING)).deserialize_cuda_engine(engine_bytes)
+    if engine is None:
+        raise RuntimeError("could not deserialize the engine for inspection")
+    ctx = engine.create_execution_context()
+    ctx.set_input_shape("input", (batch_size or config.TRT["opt_batch"], 3, config.IMG_SIZE, config.IMG_SIZE))
+    ins = engine.create_engine_inspector()
+    ins.execution_context = ctx
+    return ins.get_engine_information(trt.LayerInformationFormat.JSON)
+
+
+def trt_precision_report(model_fp32: nn.Module, precision: str, engine_bytes: bytes) -> Dict[str, object]:
+    """meta.json fields describing what the engine really runs. An INT8 engine without INT8 weight layers is
+    an error; individual layers that are not INT8 are listed and warned about."""
+    other = {"fp32": "fp32", "fp16": "fp16",
+             "int8": "fp16" if config.TRT.get("int8_allow_fp16", True) else "fp32"}[precision]
+    rep = prec_mod.trt_report(model_fp32, inspect_trt_engine(engine_bytes), other)
+    if precision == "int8":
+        lp = rep["layer_precision"]
+        if not any(p == "int8" for p in lp.values()):
+            raise prec_mod.LayerSkippedError(f"TensorRT INT8 engine reports no INT8 conv/linear layer: {rep['weight_pct_by_precision']}")
+        rep["layers_not_int8"] = {k: p for k, p in lp.items() if p != "int8"}
+        if rep["layers_not_int8"]:
+            warnings.warn(f"[backends] INT8 engine: {len(rep['layers_not_int8'])}/{len(lp)} conv/linear layers are not "
+                          f"reported as INT8: {dict(list(rep['layers_not_int8'].items())[:6])}")
+    return rep
 
 
 class _TrtRunner:
     def __init__(self, engine_path: Path, device):
         trt = _trt()
         self.trt = trt
+        self._mem0 = self._outside_torch_bytes(device)
         self.logger = trt.Logger(trt.Logger.WARNING)
         self.runtime = trt.Runtime(self.logger)
         self.engine = self.runtime.deserialize_cuda_engine(engine_path.read_bytes())
@@ -505,6 +552,17 @@ class _TrtRunner:
         self.ctx = self.engine.create_execution_context()
         self.device = torch.device(device)
         self._out_cache: Dict[int, torch.Tensor] = {}
+
+    @staticmethod
+    def _outside_torch_bytes(device) -> int:
+        """GPU memory in use that PyTorch's allocator does not own (device-wide; the GPU must be otherwise idle)."""
+        free, total = torch.cuda.mem_get_info(device)
+        return int(total - free - torch.cuda.memory_reserved(device))
+
+    def device_memory_bytes(self) -> int:
+        """Memory TensorRT itself allocated since just before this engine was loaded: weights, activations
+        and runtime. PyTorch's peak-memory counters cannot see any of it."""
+        return self._outside_torch_bytes(self.device) - self._mem0
 
     def __call__(self, x: torch.Tensor) -> torch.Tensor:
         x = x.contiguous()
@@ -532,7 +590,7 @@ def _load_trt(d: Path, meta, device) -> LoadedModel:
 # ---------------------------------------------------------------------------
 # torchao (optional)
 # ---------------------------------------------------------------------------
-TORCHAO_MODES = {"int8wo": "int8", "int8da": "int8", "int4wo": "int4"}
+TORCHAO_MODES = {"fp32": "fp32", "int8wo": "int8", "int8da": "int8", "int4wo": "int4"}
 
 
 def _torchao_config(mode: str):
@@ -550,41 +608,48 @@ def _torchao_config(mode: str):
     return fn(group_size=gs) if mode == "int4wo" else fn()
 
 
-def apply_torchao(model_fp32: nn.Module, mode: str, device="cuda", compile_mode: Optional[str] = None) -> nn.Module:
+def torchao_compiler_settings() -> None:
+    """The torch.compile settings quantize_() applies. Called explicitly so the fp32 reference is compiled
+    with exactly the same settings as the int8/int4 models."""
+    from torchao.quantization.utils import recommended_inductor_config_setter
+    recommended_inductor_config_setter()
+
+
+def apply_torchao(model_fp32: nn.Module, mode: str, device="cuda", compile_mode: Optional[str] = None,
+                  quant_config=None) -> nn.Module:
+    """fp32 (compile only), int8wo, int8da or int4wo. Every nn.Linear is checked afterwards; a skipped layer
+    raises precision.LayerSkippedError. `quant_config` overrides the config (CPU unit tests)."""
     try:
         from torchao.quantization import quantize_
     except Exception as e:  # noqa: BLE001
         raise BackendUnavailable(f"torchao not importable: {e}") from e
     dtype = torch.bfloat16 if mode == "int4wo" else torch.float32
     m = copy.deepcopy(model_fp32).eval().to(device=device, dtype=dtype)
-    quantize_(m, _torchao_config(mode), filter_fn=lambda mod, fqn: isinstance(mod, nn.Linear))
+    if mode != "fp32":
+        if mode == "int4wo":
+            gs = config.TORCHAO["int4_group_size"]
+            bad = {n: l.in_features for n, l in m.named_modules() if isinstance(l, nn.Linear) and l.in_features % gs}
+            if bad:
+                raise prec_mod.LayerSkippedError(f"int4 group size {gs} does not divide the input width of {bad}; "
+                                                 "torchao would silently skip these layers")
+        quantize_(m, quant_config or _torchao_config(mode), filter_fn=lambda mod, fqn: isinstance(mod, nn.Linear))
+        prec_mod.verify_all_linear(m, TORCHAO_MODES[mode])
     if compile_mode:
+        torchao_compiler_settings()
         m = torch.compile(m, mode=compile_mode)
     return m
 
 
 def _load_torchao(d: Path, meta, device) -> LoadedModel:
     device = torch.device(device) if device else torch.device("cuda")
-    src = load(meta["source_dir"], device="cpu")
+    # the source is found next to this artifact, so a moved or renamed MEDCOMP_ROOT keeps working
+    src_dir = d.parent / str(meta.get("source_model"))
+    src = load(src_dir if (src_dir / artifacts.META).exists() else meta["source_dir"], device="cpu")
+    torch.set_float32_matmul_precision("high")          # load() of the eager source reset it
     m = apply_torchao(src.module, meta["torchao_mode"], device, config.TORCHAO["compile_mode"])
     in_dtype = torch.bfloat16 if meta["torchao_mode"] == "int4wo" else torch.float32
     return LoadedModel(m, backend_name="torchao_gpu", precision=meta["precision"], device=device,
                        input_dtype=in_dtype, meta=meta, compiled=config.TORCHAO["compile_mode"])
-
-
-def torchao_nominal_weight_bytes(model_fp32: nn.Module, mode: str) -> int:
-    gs = config.TORCHAO["int4_group_size"]
-    total = 0
-    for mod in model_fp32.modules():
-        for name, p in list(mod.named_parameters(recurse=False)) + list(mod.named_buffers(recurse=False)):
-            if isinstance(mod, nn.Linear) and name == "weight":
-                if mode == "int4wo":
-                    total += p.numel() // 2 + 2 * 2 * (p.numel() // gs)     # packed int4 + bf16 scale/zero per group
-                else:
-                    total += p.numel() + 4 * p.shape[0]                     # int8 + fp32 per-row scale
-            else:
-                total += p.numel() * (2 if mode == "int4wo" else 4)
-    return int(total)
 
 
 def save_meta_only_artifact(meta: Dict[str, object], extra_files: Optional[Dict[str, str]] = None,
@@ -641,10 +706,16 @@ def build_variant(source_dir, precision: str, backend: str, *, torchao_mode: Opt
         raise BackendUnavailable(f"torchao_gpu: {available()['torchao_gpu']['reason']}")
 
     suffix = ""
+    if backend == "simulated":
+        if precision != "int4" or family != "resnet":
+            raise ValueError("the simulated backend is only for ResNet int4 weights")
+        suffix = "sim"
+    if backend == "torchao_gpu" and family == "resnet":
+        raise ValueError("torchao quantizes nn.Linear only, i.e. just the final layer of a ResNet: not built")
     if backend == "torchao_gpu":
         if torchao_mode not in TORCHAO_MODES or TORCHAO_MODES[torchao_mode] != precision:
             raise ValueError(f"torchao mode {torchao_mode!r} does not match precision {precision}")
-        suffix = torchao_mode[4:]   # 'wo' | 'da'
+        suffix = "" if torchao_mode == "fp32" else torchao_mode[4:]   # 'wo' | 'da'
     meta = derived_meta(src_meta, precision, backend, suffix=suffix,
                         requested_backend=requested_backend, fallback_reason=fallback_reason)
     target = config.artifact_dir(dataset, meta["model_id"])
@@ -666,8 +737,20 @@ def build_variant(source_dir, precision: str, backend: str, *, torchao_mode: Opt
         with ledger.step(f"cast_{precision}"):
             out = eager_cast(fp32, precision)
         meta["backend_version"] = f"torch {torch.__version__}"
+        meta.update(prec_mod.torch_report(out))
         add_step(meta, f"{precision}_cast", ledger)
         return artifacts.save_torch_artifact(out, meta, overwrite=overwrite)
+
+    if backend == "simulated":        # accuracy-only: no energy window, no size claim
+        sim = prec_mod.simulate_int4_weights(copy.deepcopy(fp32).cpu().float().eval())
+        rep = prec_mod.torch_report(sim)
+        meta.update(simulated=True, accuracy_only=True, stored_dtype="float32 (simulated int4)",
+                    layer_precision={k: "int4 (simulated)" for k in rep["layer_precision"]},
+                    weight_pct_by_precision={"int4 (simulated)": 100.0}, precision_source="fake quantization",
+                    weight_bytes_kind="stored fp32 bytes; simulated int4 has no real size",
+                    compression_energy_J=float("nan"), compression_energy_J_raw=float("nan"),
+                    note="per-output-channel symmetric int4 weights, fp32 activations; accuracy only")
+        return artifacts.save_torch_artifact(sim, meta, overwrite=overwrite)
 
     if backend == "torch_cpu":
         example = torch.randn(1, 3, config.IMG_SIZE, config.IMG_SIZE)
@@ -692,27 +775,37 @@ def build_variant(source_dir, precision: str, backend: str, *, torchao_mode: Opt
         if needs_calib:
             meta["calibration"] = {**calib_info, **info["calibration"]}
         meta["backend_version"] = f"tensorrt {info['trt_version']}"
-        meta["weight_bytes"] = nominal_weight_bytes(fp32, precision)
-        meta["weight_bytes_kind"] = "nominal (conv/linear weights at engine precision)"
+        meta.update(trt_precision_report(fp32, precision, files["model.engine"]))     # after the energy window
         add_step(meta, f"trt_{precision}_build", ledger)
         d = artifacts.prepare_dir(config.artifact_dir(dataset, meta["model_id"]), overwrite)
         for name, blob in files.items():
-            (d / name).write_bytes(blob)
+            artifacts.atomic_bytes(d / name, blob)
         meta["files"] = {"engine": "model.engine", "onnx": "model.onnx"}
         artifacts.write_meta(d, meta)
         return d
 
     if backend == "torchao_gpu":
         with ledger.step(f"torchao_{torchao_mode}"):
-            apply_torchao(fp32, torchao_mode, "cuda", compile_mode=None)
+            qm = apply_torchao(fp32, torchao_mode, "cuda", compile_mode=None)     # raises if a layer is skipped
         meta["torchao_mode"] = torchao_mode
-        meta["weight_bytes"] = torchao_nominal_weight_bytes(fp32, torchao_mode)
-        meta["weight_bytes_kind"] = "nominal (torchao packed Linear weights + scales)"
-        meta["note"] = "re-quantized from source_dir at load; torch.compile cost is per-process, not compression"
+        meta["compile_mode"] = config.TORCHAO["compile_mode"]
+        meta["backend_version"] = f"torchao {available()['torchao_gpu']['version']} / torch {torch.__version__}"
+        meta.update(prec_mod.torch_report(qm))
+        meta["weight_bytes"] = prec_mod.torchao_bytes(qm)
+        meta["weight_bytes_kind"] = "measured from the tensors torchao stores (packed weights, scales, zero points)"
+        meta["note"] = "rebuilt from source_dir at load; torch.compile cost is per-process, not compression"
         add_step(meta, f"torchao_{torchao_mode}", ledger)
         return save_meta_only_artifact(meta, overwrite=overwrite)
 
     raise ValueError(backend)
+
+
+def _inference_code_sha() -> str:
+    """Hash of the code that turns a stored artifact into logits: after a fix there, stored logits are not reused."""
+    here, h = Path(__file__).parent, hashlib.sha1()
+    for f in ("backends.py", "data.py", "models.py", "precision.py"):
+        h.update((here / f).read_bytes())
+    return h.hexdigest()[:12]
 
 
 def evaluate_artifact(artifact_dir, split: str = "test", batch_size: int = config.EVAL_BATCH_SIZE,
@@ -722,8 +815,23 @@ def evaluate_artifact(artifact_dir, split: str = "test", batch_size: int = confi
     from . import data, metrics
     lm = load(artifact_dir, precision=precision, device=device)
     di = data.info(lm.meta["dataset"])
+    # A saved artifact never changes, so its test logits are stored next to it: the results row, the bootstrap and
+    # the precision sweep share ONE pass over the full test set (hours, for the CPU variants).
+    cache = Path(artifact_dir) / "test_logits.npz" if split == "test" and precision is None and device is None else None
+    key = f"{lm.meta['created']}|{max_batches}|{data._source_fingerprint(di.name)}|{_inference_code_sha()}"
+    if cache is not None and cache.exists():
+        try:
+            z = np.load(cache)
+            if str(z["key"]) == key:
+                return metrics.EvalResult(z["logits"], z["labels"], metrics.compute(z["logits"], z["labels"], di.task, di.num_classes)), lm
+        except Exception as e:  # noqa: BLE001
+            warnings.warn(f"[backends] unreadable {cache} ({e}); evaluating again")
     batches = data.iter_cached(di.name, split, batch_size, lm.device, torch.float32, max_batches=max_batches)
     res = metrics.evaluate(lm, batches, di.task, di.num_classes, context=lm.model_id)
+    if cache is not None:
+        buf = io.BytesIO()
+        np.savez_compressed(buf, logits=res.logits, labels=res.labels, key=np.array(key))
+        artifacts.atomic_bytes(cache, buf.getvalue())
     return res, lm
 
 
@@ -743,7 +851,9 @@ def result_row(artifact_dir, baseline_meta: Dict[str, object], max_batches: Opti
            "compression_energy_J": m.get("compression_energy_J"),
            "compression_energy_J_raw": m.get("compression_energy_J_raw"),
            "compression_wall_s": m.get("compression_wall_s"),
-           "selection_eval_energy_J": m.get("selection_eval_energy_J"), **extra,
+           "selection_eval_energy_J": m.get("selection_eval_energy_J"),
+           "achieved_unit_ratio": m.get("achieved_unit_ratio"), "simulated": bool(m.get("simulated")),
+           "weight_pct_by_precision": json.dumps(m.get("weight_pct_by_precision") or {}), **extra,
            **metrics.prefixed(res.metrics, "test_")}
     print(f"  {row['model_id']}: test auc_macro={res.metrics['auc_macro']:.4f} params={m['params']:,} "
           f"E_comp={row['compression_energy_J']} J")

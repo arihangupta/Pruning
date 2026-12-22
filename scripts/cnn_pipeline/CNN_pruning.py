@@ -26,13 +26,16 @@ Outputs:
     results_v2/cnn_compression/<dataset>_stage_diagnostics_s<seed>.csv
     results_v2/cnn_compression/<dataset>_variant_status_s<seed>.csv   built/skipped/fallback per variant
 
-    python CNN_pruning.py [--datasets ...] [--methods ...] [--ratios 0.3 0.5 0.7] [--seeds 42] [--dry_run]
+    python CNN_pruning.py [--datasets ...] [--methods ...] [--ratios 0.3 0.5 0.7] [--seeds 42] [--fp32_only] [--dry_run]
+
+Pruned widths are multiples of config.WIDTH_MULTIPLE['cnn'] (8). meta.json and the tables show the target
+ratio, the achieved unit ratio and the achieved parameter reduction.
 """
 from __future__ import annotations
 
 import argparse
 import copy
-import math
+import json
 import sys
 from pathlib import Path
 
@@ -42,7 +45,8 @@ import torch
 import torch.optim as optim
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from shared import artifacts, backends, config, data, energy, kd, metrics, models, quantize, train  # noqa: E402
+from shared import artifacts, backends, config, data, energy, kd, metrics, models, quantize, resume, train  # noqa: E402
+from shared.rounding import pruned_width  # noqa: E402
 from shared.models import CustomResNet  # noqa: E402
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -55,6 +59,7 @@ SOURCE_ARCH = "resnet50"
 MAX_BATCHES = None                   # set to config.DRY_RUN_BATCHES by --dry_run
 CALIB_N = None                       # smaller PTQ calibration set in --dry_run
 VARIANTS_ONLY = None                 # --variants: subset of config.VARIANTS, e.g. fp16:torch_eager
+FP32_ONLY = False                    # --fp32_only: variants are built later (run_all.py stage 8)
 KD_SETTINGS = kd.settings("cnn")     # --legacy_kd switches to config.KD_LEGACY['cnn']
 
 
@@ -215,22 +220,55 @@ def assert_all_trainable(model, opt, where):
                            f"e.g. {(frozen or missing)[:3]}")
 
 
-def kd_epoch(student, teacher, loader, opt, multi_label):
+def kd_cfg() -> dict:
+    return config.CNN_KD if KD_SETTINGS["settings"] == "unified" else config.CNN_KD_LEGACY
+
+
+def long_training(model, epochs, lr, loader):
+    """(optimizer, scheduler, patience) of the long phases, the same recipe as ViT KD. KD and the extra-training
+    control share it, so the control really has the KD budget."""
+    cfg = kd_cfg()
+    if "warmup_epochs" not in cfg:
+        return optim.Adam(model.parameters(), lr=lr), None, None
+    nb = MAX_BATCHES or min(len(loader), cfg["max_batches"] or len(loader))
+    opt = optim.AdamW(model.parameters(), lr=lr, weight_decay=cfg["weight_decay"])
+    sched = train.make_scheduler(opt, dict(scheduler="warmup_cosine", warmup_epochs=cfg["warmup_epochs"], min_lr=cfg["min_lr"], lr=lr), nb, epochs)
+    return opt, sched, cfg["early_stop_patience"]
+
+
+def recovery_training(model, loader):
+    """(epochs, lr, optimizer, scheduler) after plain pruning, the same recipe as ViT pruning recovery."""
+    c = config.CNN_PRUNE
+    if KD_SETTINGS["settings"] != "unified":                    # legacy reproduction: 2 epochs, Adam, constant lr
+        return c["finetune_epochs"], c["finetune_lr"], optim.Adam(model.parameters(), lr=c["finetune_lr"]), None
+    epochs, lr = config.DRY_RUN_EPOCHS if MAX_BATCHES else c["recovery_epochs"], c["recovery_lr"]
+    opt = optim.AdamW(model.parameters(), lr=lr, weight_decay=c["recovery_weight_decay"])
+    sched = optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs * (MAX_BATCHES or len(loader)), eta_min=c["recovery_min_lr"])
+    return epochs, lr, opt, sched
+
+
+def kd_epoch(student, teacher, loader, opt, multi_label, sched=None):
     assert_all_trainable(student, opt, "kd_epoch")
     teacher.eval(); student.train()
     for b, (imgs, labels) in enumerate(lim(loader)):
-        if config.CNN_KD["max_batches"] is not None and b >= config.CNN_KD["max_batches"]:
+        if kd_cfg()["max_batches"] is not None and b >= kd_cfg()["max_batches"]:
             break
         imgs, labels = imgs.to(DEVICE, non_blocking=True), labels.to(DEVICE, non_blocking=True)
         with torch.no_grad():
             t = teacher(imgs)
         loss = kd.kd_loss(student(imgs), t, labels, multi_label, KD_SETTINGS)
+        if not torch.isfinite(loss):
+            raise FloatingPointError("non-finite KD loss")
         opt.zero_grad(set_to_none=True)
         loss.backward()
+        if sched is not None:                       # the long recipe (long_training), as in ViT KD
+            torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0)
         opt.step()
+        if sched is not None:
+            sched.step()
 
 
-def finetune_epoch(model, loader, opt, multi_label):
+def finetune_epoch(model, loader, opt, multi_label, sched=None):
     assert_all_trainable(model, opt, "finetune_epoch")
     model.train()
     for imgs, labels in lim(loader):
@@ -239,7 +277,11 @@ def finetune_epoch(model, loader, opt, multi_label):
         if not torch.isfinite(loss):
             raise FloatingPointError("non-finite fine-tune loss")
         loss.backward()
+        if sched is not None:                       # the long recipe (long_training), as in ViT KD
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
+        if sched is not None:
+            sched.step()
 
 
 # ---------------------------------------------------------------------------
@@ -254,38 +296,47 @@ def val_metrics(model, ds, selection_ledger, tag):
     return res.metrics
 
 
-def trained_with_selection(model, ds, epochs, opt, step_fn, ledger, selection, tag, diag):
-    """`epochs` epochs of `step_fn` (each in its own compression window); keep the epoch with the best
-    validation macro AUC."""
-    best, best_state, best_ep = -math.inf, None, -1
-    for ep in range(epochs):
-        with ledger.step(f"{tag}_ep{ep}"):
-            step_fn(opt)
-        vm = val_metrics(model, ds, selection, f"{tag}_ep{ep}")
-        diag.append({"stage": f"{tag}_ep{ep}", **metrics.prefixed(vm, "val_")})
-        if vm[config.SELECTION_METRIC] > best:
-            best, best_ep = vm[config.SELECTION_METRIC], ep
-            best_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
-    if best_state is not None:
-        model.load_state_dict(best_state)
-    return model, best_ep
+def trained_with_selection(model, ds, epochs, opt, step_fn, ledger, selection, tag, diag, loader, ckpt, sched=None, patience=None):
+    """Up to `epochs` epochs of `step_fn` (each in its own compression window); keep the epoch with the best
+    validation macro AUC. Resumable after every epoch."""
+    return resume.train_epochs(model, epochs=epochs, epoch_fn=lambda ep: step_fn(opt),
+                               val_fn=lambda ep: val_metrics(model, ds, selection, f"{tag}_ep{ep}"), opt=opt, sched=sched, patience=patience,
+                               ledger=ledger, selection=selection, tag=tag, log=diag, loader=loader, ckpt=ckpt)
 
 
 def extra_ft_epochs() -> int:
     e = config.EXTRA_FT["cnn"]["epochs"]
-    return config.CNN_KD["epochs"] + config.CNN_PRUNE["finetune_epochs"] if e == "auto" else int(e)
+    return kd_cfg()["epochs"] + config.CNN_PRUNE["finetune_epochs"] if e == "auto" else int(e)
 
 
 # ---------------------------------------------------------------------------
 # Pipelines
 # ---------------------------------------------------------------------------
-def run_prune(base, ds, ratio, train_loader, multi_label, ledger, selection, diag):
-    model = copy.deepcopy(base).to(DEVICE)
-    keep_ratio = 1.0 - ratio
-    for s in STAGES:
+def target_planes(planes, ratio):
+    """Kept internal channels per stage: multiples of config.WIDTH_MULTIPLE['cnn']. The ONE rule used by
+    pruning, pruning_kd and the KD student, so their widths always match."""
+    return [pruned_width(p, ratio, config.WIDTH_MULTIPLE["cnn"]) for p in planes]
+
+
+def run_prune(base, ds, ratio, train_loader, multi_label, ledger, selection, diag, ckpt):
+    model, first = copy.deepcopy(base).to(DEVICE), 0
+    planes = target_planes(base.stage_planes, ratio)
+    st = ckpt.load("prune")
+    if st is not None:
+        logs = json.loads(st["logs"])
+        ledger.steps[:], selection.steps[:], diag[:] = logs["ledger"], logs["selection"], logs["log"]
+        model = CustomResNet([int(p) for p in st["planes"]], num_classes=data.info(ds).num_classes).to(DEVICE)
+        model.load_state_dict(st["model"])
+        resume.set_rng_state(st["rng"], train_loader)
+        first = st["stage"] + 1
+        if first < len(STAGES):
+            ckpt.resumed_at.append(f"prune:{STAGES[first]}")
+        print(f"  [prune] stages {STAGES[:first]} already done, not repeated", flush=True)
+    for i, (s, keep_k) in enumerate(zip(STAGES, planes)):
+        if i < first:
+            continue
         with ledger.step(f"prune_{s}"):
             orig = stage_orig_channels(model, s)
-            keep_k = max(1, int(math.floor(orig * keep_ratio)))
             kept = compute_stage_keep(model, s, keep_k, lim(train_loader),
                                       MAX_BATCHES or config.CNN_PRUNE["importance_batches"], multi_label)
             keep = {k: (kept if k == s else np.arange(stage_orig_channels(model, k))) for k in STAGES}
@@ -294,14 +345,24 @@ def run_prune(base, ds, ratio, train_loader, multi_label, ledger, selection, dia
         vm = val_metrics(model, ds, selection, f"after_{s}")
         diag.append({"stage": f"prune_{s}", "kept_channels": int(len(kept)), "orig_channels": int(orig),
                      **metrics.prefixed(vm, "val_")})
+        ckpt.save("prune", {"stage": i, "planes": list(model.stage_planes), "model": resume._cpu(model.state_dict()),
+                            "rng": resume.rng_state(train_loader),
+                            "logs": resume.pack_logs(ledger=ledger.steps, selection=selection.steps, log=diag)})
+        print(f"  [progress] pruning {s} ({i + 1}/{len(STAGES)}): {orig} -> {len(kept)} channels", flush=True)
     return model
 
 
+def achieved(base_planes, planes, ratio):
+    return {"width_multiple": config.WIDTH_MULTIPLE["cnn"],
+            "achieved_unit_ratio": 1.0 - sum(planes) / sum(base_planes),
+            "achieved_unit_ratios": {s: 1.0 - k / o for s, k, o in zip(STAGES, planes, base_planes)}}
+
+
 def make_student(baseline, ds, ratio, ledger):
-    """Slim KD student. Width = baseline width x (1 - ratio) per stage."""
+    """Slim KD student with exactly the widths pruning produces at this ratio."""
     init = config.KD_STUDENT_INIT["cnn"]
     nc = data.info(ds).num_classes
-    planes = [max(1, int(p * (1.0 - ratio))) for p in models.infer_stage_planes(baseline.state_dict())]
+    planes = target_planes(models.infer_stage_planes(baseline.state_dict()), ratio)
     with ledger.step("student_init"):
         if init == "imagenet_pruned":
             keep = {s: l1_stage_keep(baseline, s, k) for s, k in zip(STAGES, planes)}
@@ -313,7 +374,7 @@ def make_student(baseline, ds, ratio, ledger):
     return student, init
 
 
-def run_method(method, baseline, base_meta, ds, ratio, train_loader, seed, rows, diag):
+def run_method(method, baseline, base_meta, ds, ratio, seed, rows, diag):
     di = data.info(ds)
     ml = di.multi_label
     chain = f"{method}{ratio:g}" if method in RATIO_METHODS else method
@@ -324,12 +385,20 @@ def run_method(method, baseline, base_meta, ds, ratio, train_loader, seed, rows,
         print(f"  exists, reusing {target.name}")
         rows.append(final_row(target, base_meta))
         return target
+    # every model starts from the same seed and its own loader: results do not depend on what else ran
+    data.seed_everything(seed, deterministic=True)
+    bs = config.CNN_PRUNE["batch_sizes"].get(ds, 32)
+    train_loader = data.make_loader(ds, "train", bs, augment="none", shuffle=True, seed=seed,
+                                    num_workers=0 if MAX_BATCHES else 2)
+    ckpt = resume.Checkpoint(ds, target.name, dict(
+        prune=config.CNN_PRUNE, cnn_kd=kd_cfg(), kd=KD_SETTINGS, ft=config.EXTRA_FT["cnn"], ratio=ratio, max_batches=MAX_BATCHES,
+        width=config.WIDTH_MULTIPLE["cnn"], init=config.KD_STUDENT_INIT["cnn"], importance=config.IMPORTANCE_LOSS))
     ledger = energy.CompressionLedger(f"{ds}:{chain}")
     selection = energy.CompressionLedger(f"{ds}:{chain}:selection")
     mdiag, extra = [], {}
 
     if method in ("pruning", "pruning_kd"):
-        model = run_prune(baseline, ds, ratio, train_loader, ml, ledger, selection, mdiag)
+        model = run_prune(baseline, ds, ratio, train_loader, ml, ledger, selection, mdiag, ckpt)
         extra.update(importance_loss=config.IMPORTANCE_LOSS, pruning_granularity="bottleneck_channel_group",
                      calibration=dict(epochs=config.CNN_PRUNE["calib_epochs"],
                                       max_batches=config.CNN_PRUNE["calib_max_batches"]))
@@ -342,19 +411,32 @@ def run_method(method, baseline, base_meta, ds, ratio, train_loader, seed, rows,
         raise ValueError(method)
 
     if method in ("pruning_kd", "kd"):
-        opt = optim.Adam(model.parameters(), lr=config.CNN_KD["lr"])
-        model, _ = trained_with_selection(model, ds, config.CNN_KD["epochs"], opt,
-                                          lambda o: kd_epoch(model, baseline, train_loader, o, ml),
-                                          ledger, selection, "kd", mdiag)
-        extra["kd"] = {**KD_SETTINGS, "epochs": config.CNN_KD["epochs"], "lr": config.CNN_KD["lr"]}
+        kd_epochs = config.DRY_RUN_EPOCHS if MAX_BATCHES else kd_cfg()["epochs"]
+        opt, sched, patience = long_training(model, kd_epochs, kd_cfg()["lr"], train_loader)
+        model, kd_best = trained_with_selection(model, ds, kd_epochs, opt,
+                                                lambda o: kd_epoch(model, baseline, train_loader, o, ml, sched),
+                                                ledger, selection, "kd", mdiag, train_loader, ckpt, sched, patience)
+        extra["kd"] = {**KD_SETTINGS, "epochs": kd_epochs, "lr": kd_cfg()["lr"]}
+        extra["selected_kd_epoch"] = kd_best
 
     ft_epochs = extra_ft_epochs() if method == "baseline_ft" else config.CNN_PRUNE["finetune_epochs"]
     ft_lr = config.EXTRA_FT["cnn"]["lr"] if method == "baseline_ft" else config.CNN_PRUNE["finetune_lr"]
-    opt = optim.Adam(model.parameters(), lr=ft_lr)
+    if method == "baseline_ft":
+        ft_epochs = config.DRY_RUN_EPOCHS if MAX_BATCHES else ft_epochs
+        opt, sched, patience = long_training(model, ft_epochs, ft_lr, train_loader)
+    elif method == "pruning":
+        ft_epochs, ft_lr, opt, sched = recovery_training(model, train_loader)
+        patience = None
+    else:
+        opt, sched, patience = optim.Adam(model.parameters(), lr=ft_lr), None, None
     model, best_ep = trained_with_selection(model, ds, ft_epochs, opt,
-                                            lambda o: finetune_epoch(model, train_loader, o, ml),
-                                            ledger, selection, "finetune", mdiag)
+                                            lambda o: finetune_epoch(model, train_loader, o, ml, sched),
+                                            ledger, selection, "finetune", mdiag, train_loader, ckpt, sched, patience)
     extra.update(finetune=dict(epochs=ft_epochs, lr=ft_lr), selected_finetune_epoch=best_ep)
+
+    if method in RATIO_METHODS:
+        extra.update(achieved(baseline.stage_planes, model.stage_planes, ratio))
+    extra["resumed_at"] = ckpt.resumed_at
 
     # ---- outside all windows: measure, save, evaluate ----
     model = model.eval()
@@ -367,6 +449,7 @@ def run_method(method, baseline, base_meta, ds, ratio, train_loader, seed, rows,
         **extra, **artifacts.measured_fields(model, base_meta["params"]))
     finish_meta(meta, method, ledger, selection)
     d = artifacts.save_torch_artifact(model.cpu(), meta)
+    ckpt.clear()
     for r in mdiag:
         diag.append({"dataset": ds, "model_id": meta["model_id"], **r})
     rows.append(final_row(d, base_meta))
@@ -392,6 +475,8 @@ def final_row(artifact_dir, base_meta):
 
 
 def precision_variants(src_dir, base_meta, rows, status):
+    if FP32_ONLY:
+        return
     dirs, st = quantize.make_variants(src_dir, only=VARIANTS_ONLY, calib_n=CALIB_N)
     status += st
     rows += [final_row(d, base_meta) for d in dirs]
@@ -409,27 +494,24 @@ def process_dataset(ds, seed, methods, ratios):
     baseline = backends.build_module(base_meta, artifacts.load_state_dict(base_dir / "weights.pt")).to(DEVICE).eval()
     print(f"Baseline: {base_dir}")
 
-    data.seed_everything(seed, deterministic=True)
-    bs = config.CNN_PRUNE["batch_sizes"].get(ds, 32)
-    train_loader = data.make_loader(ds, "train", bs, augment="none", shuffle=True, seed=seed,
-                                    num_workers=0 if MAX_BATCHES else 2)
-    rows, diag, status = [final_row(base_dir, base_meta)], [], []
+    rows, diag, status = [] if FP32_ONLY else [final_row(base_dir, base_meta)], [], []   # CNN_train.py already evaluated it
     precision_variants(base_dir, base_meta, rows, status)
     todo = [(m, None) for m in methods if m not in RATIO_METHODS] + \
            [(m, r) for r in ratios for m in methods if m in RATIO_METHODS]
     for method, ratio in todo:
         print(f"\n--- {method}" + (f" @ prune ratio {ratio}" if ratio is not None else "") + " ---")
-        d = run_method(method, baseline, base_meta, ds, ratio, train_loader, seed, rows, diag)
+        d = run_method(method, baseline, base_meta, ds, ratio, seed, rows, diag)
         precision_variants(d, base_meta, rows, status)
     tag = f"_s{seed}"
-    pd.DataFrame(rows).to_csv(out_dir / f"{ds}_compression{tag}.csv", index=False)
-    pd.DataFrame(diag).to_csv(out_dir / f"{ds}_stage_diagnostics{tag}.csv", index=False)
-    pd.DataFrame(status).to_csv(out_dir / f"{ds}_variant_status{tag}.csv", index=False)
+    artifacts.merge_csv(pd.DataFrame(rows), out_dir / f"{ds}_compression{tag}.csv", ["model_id"])
+    artifacts.merge_csv(pd.DataFrame(diag), out_dir / f"{ds}_stage_diagnostics{tag}.csv", ["model_id"])
+    artifacts.merge_csv(pd.DataFrame(status), out_dir / f"{ds}_variant_status{tag}.csv",
+                        ["source_model", "precision", "requested_backend"])
     print(f"Saved {out_dir / f'{ds}_compression{tag}.csv'}")
 
 
 def main():
-    global MAX_BATCHES, CALIB_N, KD_SETTINGS, VARIANTS_ONLY
+    global MAX_BATCHES, CALIB_N, KD_SETTINGS, VARIANTS_ONLY, FP32_ONLY
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--datasets", nargs="+", default=config.DATASETS)
     ap.add_argument("--methods", nargs="+", default=METHODS, choices=METHODS)
@@ -437,11 +519,13 @@ def main():
     ap.add_argument("--seeds", nargs="+", type=int, default=config.TRAIN_SEEDS)
     ap.add_argument("--variants", nargs="+", default=None,
                     help="build only these variants (default: all of config.VARIANTS), e.g. fp16:torch_eager int8:tensorrt")
+    ap.add_argument("--fp32_only", action="store_true", help="only the compressed fp32 model; precision/backend variants "
+                    "are built later by quantize.py (how run_all.py runs it)")
     ap.add_argument("--legacy_kd", action="store_true",
                     help="LEGACY REPRODUCTION: old CNN KD values (config.KD_LEGACY['cnn']); outputs to *_repro roots")
     ap.add_argument("--dry_run", action="store_true", help="2 batches per loop; outputs to *_dryrun roots")
     args = ap.parse_args()
-    VARIANTS_ONLY = args.variants
+    VARIANTS_ONLY, FP32_ONLY = args.variants, args.fp32_only
     if args.legacy_kd:
         KD_SETTINGS = kd.settings("cnn", legacy=True)
         config.enable_repro()

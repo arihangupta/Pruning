@@ -29,7 +29,7 @@ import pandas as pd
 from . import config
 
 BOOT_METRICS = {"multiclass": ["auc_macro", "auc_weighted", "accuracy", "f1_macro"],
-                "multilabel": ["auc_macro", "hamming_acc", "exact_match_acc", "f1_macro"]}
+                "multilabel": ["auc_macro", "label_acc", "f1_macro"]}
 MAX_RETRIES = 2
 SEED_RE = re.compile(r"__s\d+$")
 
@@ -58,9 +58,11 @@ def _worker(artifact_dir: str, n_boot: int, out_path: str, max_batches, dry_run,
         di = data.info(lm.meta["dataset"])
         probs = metrics.logits_to_probs(res.logits, di.task)
         mat = boot_matrix(probs, res.labels, di.task, di.num_classes, n_boot)
-        np.savez_compressed(out_path, probs=probs.astype(np.float32), labels=res.labels, boot=mat,
+        tmp = Path(out_path).with_name(f".{Path(out_path).stem}.tmp.npz")     # an existing file means "done": never leave half of one
+        np.savez_compressed(tmp, probs=probs.astype(np.float32), labels=res.labels, boot=mat,
                             names=np.array(BOOT_METRICS[di.task]),
                             point=np.array([res.metrics[k] for k in BOOT_METRICS[di.task]]))
+        tmp.replace(out_path)
         q.put(("ok", lm.model_id))
     except Exception:  # noqa: BLE001 - reported to the driver
         q.put(("error", traceback.format_exc()))

@@ -60,7 +60,7 @@ DATASET_SOURCES = {name: ("npy_dir", DATA_ROOT / f"{name}_{IMG_SIZE}") for name 
 # ---------------------------------------------------------------------------
 # Seeds
 # ---------------------------------------------------------------------------
-TRAIN_SEEDS = [42]          # e.g. [42, 43, 44] for seed variance
+TRAIN_SEEDS = [int(x) for x in os.environ.get("MEDCOMP_SEEDS", "42").split()]   # e.g. MEDCOMP_SEEDS="42 43 44"
 EVAL_SEED = 42              # bootstrap / calibration-subset sampling
 
 # ---------------------------------------------------------------------------
@@ -125,13 +125,24 @@ KD = dict(alpha_distill=0.5, temperature=4.0, multilabel_distill="bce_soft")
 KD_LEGACY = {"cnn": dict(alpha_distill=0.3, temperature=3.0, multilabel_distill="mse"),
              "vit": dict(alpha_distill=0.7, temperature=4.0, multilabel_distill="mse")}
 
+# Hardware-friendly widths (shared/rounding.py). ViT embedding and MLP widths: multiples of 32 (also what
+# torchao int4 needs: every Linear input divisible by int4_group_size). ResNet stage widths: multiples of 8.
+# Attention heads are kept whole, at least one per layer.
+WIDTH_MULTIPLE = dict(vit=32, cnn=8)
+
 CNN_PRUNE = dict(
     importance_batches=50,        # batches used for channel importance per stage
     calib_epochs=1, calib_max_batches=150, calib_lr=3e-4,   # local per-stage calibration
-    finetune_epochs=2, finetune_lr=1e-4,                     # global fine-tune
+    finetune_epochs=2, finetune_lr=1e-4,                     # short global fine-tune after KD (kd, pruning_kd)
+    # Plain pruning (no KD): the ViT recovery budget and schedule (VIT_ONESHOT: AdamW, cosine, 10 epochs, best epoch kept)
+    recovery_epochs=10, recovery_lr=1e-4, recovery_min_lr=1e-6, recovery_weight_decay=0.01,
     batch_sizes={"dermamnist": 32, "pathmnist": 16, "bloodmnist": 32, "chestmnist": 16},
 )
-CNN_KD = dict(epochs=2, lr=3e-4, max_batches=None)
+# Same training budget and schedule as VIT_KD (AdamW, linear warmup + cosine, up to 50 epochs, early stopping);
+# only the peak learning rate and the batch size (CNN_PRUNE.batch_sizes) are the ResNet's own.
+CNN_KD = dict(epochs=50, lr=3e-4, min_lr=1e-6, weight_decay=0.01, warmup_epochs=3,
+              early_stop_patience=10, max_batches=None)
+CNN_KD_LEGACY = dict(epochs=2, lr=3e-4, max_batches=None)   # --legacy_kd only: Adam, constant lr, no early stopping
 VIT_KD = dict(epochs=50, lr=5e-4, min_lr=1e-6, weight_decay=0.01, warmup_epochs=3,
               early_stop_patience=10, batch_size=64)
 VIT_ONESHOT = dict(
@@ -142,7 +153,7 @@ VIT_ONESHOT = dict(
 # Section 3.2 extra-training control ('baseline_ft'): the baseline fine-tuned for the same number of
 # additional epochs as the compression pipelines of that family. 'auto' =
 #   CNN: CNN_KD.epochs + CNN_PRUNE.finetune_epochs (the pruning_kd budget; per-stage calibration is
-#        <1 epoch of partial training and is not counted)
+#        <1 epoch of partial training and is not counted), with the schedule and early stopping of CNN_KD
 #   ViT: VIT_ONESHOT.recovery_epochs (the pruning budget; KD students are separate models whose
 #        control is the student-architecture baseline)
 EXTRA_FT = {"cnn": dict(epochs="auto", lr=CNN_PRUNE["finetune_lr"]),
@@ -165,7 +176,10 @@ LEGACY_METHOD_RENAME = {"regional_pruning": "pruning", "hybrid_pruning": "prunin
 PRECISIONS = ["fp32", "fp16", "amp_fp16", "bf16", "int8", "int4"]
 STORED_DTYPE = {"fp32": "float32", "amp_fp16": "float32", "fp16": "float16", "bf16": "bfloat16",
                 "int8": "int8", "int4": "int4"}
-BACKENDS = ["torch_eager", "tensorrt", "torch_cpu", "torchao_gpu"]
+BACKENDS = ["torch_eager", "tensorrt", "torch_cpu", "torchao_gpu", "simulated"]
+# 'simulated' = fake-quantized weights run in fp32: an ACCURACY-ONLY what-if. It has no real speed, energy or
+# size, so these artifacts are excluded from every benchmark, energy, parity and radar output.
+ACCURACY_ONLY_BACKENDS = {"simulated"}
 
 # Section 3.7: variants built by quantize.py for EVERY fp32 source model (baseline, baseline_ft, each
 # pruned ratio, each KD student). (precision, backend, torchao_mode). Unavailable backends are skipped
@@ -175,24 +189,39 @@ VARIANTS = [
     ("fp32", "tensorrt", None), ("fp16", "tensorrt", None), ("int8", "tensorrt", None),
     ("fp32", "torch_cpu", None), ("int8", "torch_cpu", None),
 ]
-TORCHAO_VARIANTS = [("int8", "torchao_gpu", "int8wo"), ("int4", "torchao_gpu", "int4wo")]
-BUILD_TORCHAO = True              # FLAG: torchao int8/int4 GPU variants (skipped + recorded if torchao is unavailable)
+# torchao quantizes nn.Linear only. That covers a ViT, but in ResNet-50 it is just the final layer, so torchao is
+# ViT-only. "fp32" = unquantized, compiled with the SAME torch.compile mode and compiler settings: the
+# reference for torchao int8/int4 speed, energy and parity. (int4 kernels need bf16 for everything else.)
+TORCHAO_VARIANTS = [("fp32", "torchao_gpu", "fp32"), ("int8", "torchao_gpu", "int8wo"), ("int4", "torchao_gpu", "int4wo")]
+SIMULATED_VARIANTS = [("int4", "simulated", "int4sim")]     # ResNet only: per-channel int4 weights, accuracy only
+BUILD_TORCHAO = True              # FLAG: torchao GPU variants (skipped + recorded if torchao is unavailable)
+
+
+def variants_for(family: str) -> list:
+    """(precision, backend, mode) built for every fp32 source of a family ('resnet'/'cnn' or a ViT family)."""
+    if family in ("resnet", "cnn"):
+        return list(VARIANTS) + list(SIMULATED_VARIANTS)
+    return list(VARIANTS) + (list(TORCHAO_VARIANTS) if BUILD_TORCHAO else [])
+
 
 CALIB = dict(
     n_images=512,                 # drawn from the TRAINING split, never test
     batch_size=32,
-    trt_calibrator="entropy",     # FLAG: 'entropy' | 'minmax' | 'percentile' (TRT legacy calibrator, quantile below)
+    trt_calibrator="entropy",     # FLAG: 'entropy' | 'minmax' | 'percentile' (quantile below)
     trt_percentile=0.9999,
     cpu_engine="x86",             # torch.ao quantized engine (fbgemm-based)
 )
-TRT = dict(min_batch=1, opt_batch=32, max_batch=256, workspace_gb=4, onnx_opset=17,
+# FLAG int8_mode: 'explicit' = Q/DQ nodes on every conv and linear layer (shared/qdq.py) | 'implicit' = the
+# deprecated TensorRT calibrator, which decides by itself what becomes INT8.
+TRT = dict(int8_mode="explicit", min_batch=1, opt_batch=32, max_batch=256, workspace_gb=4, onnx_opset=17,
            int8_allow_fp16=True)   # FLAG: INT8 engines may run non-quantizable layers in FP16 (trtexec --int8 --fp16)
 TORCHAO = dict(int4_group_size=32, compile_mode="max-autotune")
 VIT_CPU_INT8_MODE = "static"     # FLAG: 'static' (QuantWrapper per nn.Linear) | 'dynamic'; static falls back to dynamic
 
 # Section 3.9 precision sweep order (each step uses the backend below; int8 = TensorRT, else torch_cpu)
 SWEEP = [("fp32", "torch_eager"), ("fp16", "torch_eager"), ("bf16", "torch_eager"),
-         ("int8", "tensorrt"), ("int4", "torchao_gpu")]
+         ("int8", "tensorrt"), ("int4", "torchao_gpu"), ("int4", "simulated")]
+# ^ int4: torchao for ViTs, simulated (accuracy only) for ResNet-50
 NONINFERIORITY_MARGIN_AUC = 0.01   # 1 percentage point of macro AUC
 
 # ---------------------------------------------------------------------------
@@ -244,6 +273,28 @@ EFFICIENCY_FULL = dict(warmup_cap_s=60.0, min_run_time_s=5.0, latency_iters=500,
 # validate_protocol.py: max allowed |difference| between protocols, and the fallback energy window
 PROTOCOL_VALIDATION = dict(n_variants=10, max_diff_pct=3.0, fallback_energy_min_s=20.0,
                            head_check_max_diff_pct=1.0)
+
+# ---------------------------------------------------------------------------
+# Isolation experiment (isolation_experiment.py): what does compression itself change?
+# ---------------------------------------------------------------------------
+ISOLATION = dict(
+    # FLAG: which datasets' models are measured. ResNet-50 shapes and all baselines are identical for every
+    # dataset; only pruned ViTs differ slightly, so one dataset represents all of them.
+    datasets=["pathmnist"],
+    precisions={"tensorrt": ["fp32", "fp16", "int8"], "torch_eager": ["fp32", "fp16"],
+                "torchao_gpu": ["fp32", "int8", "int4"], "torch_cpu": ["fp32", "int8"]},   # torch_cpu: only without a GPU
+    batch_sizes=[1, 8, 32, 64, 128, 256],
+    repeats=3,                                 # fresh processes
+    window_min_s=3.0, window_step_s=2.0, window_max_s=9.0, slice_s=0.5, ci_rel=0.03,
+    warmup_cap_s=5.0,
+    pipeline_dataset="pathmnist",              # images fed by the DATA ONLY and END TO END pipelines
+    pil_workers=[0, 2, 4, 8, 16],              # capped at the number of CPU threads
+    pipeline_batch_size=64, pipeline_window_s=12.0,
+    clock_core_fracs=[1.0, 0.75, 0.5], clock_batch_size=64, clock_settle_s=3.0,
+    not_saturated_gain=0.05,                   # still gaining > 5% at the largest batch size
+    fit_min_r2=0.98, fit_max_rel_resid=0.15,   # otherwise the linear fit is reported as poor and not used
+    limit_ratio=1.25, limit_reach=0.85,        # rules for model-limited / data-limited / mixed
+)
 
 # ---------------------------------------------------------------------------
 # Evaluation / statistics
@@ -318,8 +369,18 @@ FIGURES = dict(
 # ---------------------------------------------------------------------------
 DRY_RUN_BATCHES = 2
 DRY_RUN_IDLE_SECONDS = 2
+DRY_RUN_EPOCHS = int(os.environ.get("MEDCOMP_DRY_EPOCHS", "1"))   # >1 only to test kill/resume
+# MEDCOMP_TINY=1 (local tests only, dry runs only): 4-block narrow ResNet and 2-block ViTs without pretrained
+# weights, so a whole-pipeline dry run finishes on a laptop CPU. Its outputs mean nothing.
+TINY_MODELS = os.environ.get("MEDCOMP_TINY", "0") == "1"
 # MEDCOMP_SYNTHETIC=1 substitutes small random arrays for missing datasets (local smoke tests only).
 SYNTHETIC_DATA = os.environ.get("MEDCOMP_SYNTHETIC", "0") == "1"
+if TINY_MODELS:                     # a smaller grid as well: every kind of job, few of each
+    DATASETS = [d for d in DATASETS if d in ("bloodmnist", "chestmnist")]
+    PRUNE_RATIOS = [0.5]
+    VIT_ARCHS = ["vit_tiny_patch16_224", "vit_small_patch16_224"]
+    VIT_KD_PAIRS = [("vit_small_patch16_224", "vit_tiny_patch16_224")]
+    ISOLATION["datasets"], ISOLATION["pipeline_dataset"] = ["bloodmnist"], "bloodmnist"
 SYNTHETIC_SIZES = {"train": 96, "val": 32, "test": 64}
 
 

@@ -10,8 +10,9 @@ Multiclass (BloodMNIST, DermaMNIST, PathMNIST):
 Multi-label (ChestMNIST, 14 labels; sigmoid, threshold 0.5):
     auc_macro        unweighted mean of per-label ROC AUC                <- PRIMARY
     auc_label_<i>    per-label ROC AUC
-    exact_match_acc  all 14 labels correct (subset accuracy)
-    hamming_acc      mean per-label accuracy (1 - Hamming loss); the legacy scripts' "acc"
+    label_acc        mean per-label accuracy (1 - Hamming loss) = MedMNIST's official "ACC" for ChestMNIST
+                     and the legacy scripts' "acc". The ONLY multi-label accuracy reported anywhere. Most
+                     labels are rare, so predicting "no finding" already scores ~0.95: read it with AUC.
     f1_macro         macro F1 over labels
 
 Both: loss (CE or BCE from the same logits), n, n_auc_classes (classes with both outcomes).
@@ -30,8 +31,9 @@ import numpy as np
 from scipy.stats import rankdata
 
 PRIMARY_METRIC = "auc_macro"
-# Headline "accuracy" column in tables for each task (both multi-label accuracies are always reported).
-HEADLINE_ACCURACY = {"multiclass": "accuracy", "multilabel": "hamming_acc"}
+# The one accuracy metric per task, used by every table, figure and bootstrap.
+HEADLINE_ACCURACY = {"multiclass": "accuracy", "multilabel": "label_acc"}
+ACCURACY_LABEL = {"accuracy": "top-1 accuracy", "label_acc": "mean per-label accuracy (MedMNIST ACC)"}
 
 
 class NonFiniteOutputError(RuntimeError):
@@ -104,8 +106,7 @@ def metrics_from_probs(probs: np.ndarray, labels: np.ndarray, task: str, num_cla
         out["auc_macro"] = float(np.mean(aucs[valid])) if valid.any() else float("nan")
         pred = probs >= 0.5
         truth = labels > 0.5
-        out["exact_match_acc"] = float(np.mean(np.all(pred == truth, axis=1)))
-        out["hamming_acc"] = float(np.mean(pred == truth))
+        out["label_acc"] = float(np.mean(pred == truth))
         tp = np.sum(pred & truth, axis=0).astype(float)
         fp = np.sum(pred & ~truth, axis=0).astype(float)
         fn = np.sum(~pred & truth, axis=0).astype(float)

@@ -35,6 +35,7 @@ def main():
         config.enable_dry_run()
     out = config.RESULTS_ROOT / "bootstrap"
     out.mkdir(parents=True, exist_ok=True)
+    missing = []
     for ds in a.datasets:
         metas = artifacts.select(ds, a.family, a.models)
         if not metas:
@@ -47,7 +48,11 @@ def main():
             dl.to_csv(out / f"{ds}_delong.csv", index=False)
         if not seeds.empty:
             seeds.to_csv(out / f"{ds}_across_seeds.csv", index=False)
+        missing += [f"{ds}/{m['model_id']}" for m in metas if not bootstrap.preds_path(out, ds, m["model_id"]).exists()]
         print(f"[bootstrap] {ds}: {ci['model_id'].nunique() if not ci.empty else 0} models -> {out}")
+
+    if missing:
+        sys.exit(f"[bootstrap] {len(missing)} models could not be evaluated (see <ds>_status.csv): {missing[:10]}")
 
 
 if __name__ == "__main__":

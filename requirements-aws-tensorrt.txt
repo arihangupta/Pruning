@@ -1,0 +1,2 @@
+# Separate file: its installer fetches NVIDIA's libraries while pip runs, and needs `wheel` to be present first.
+tensorrt-cu12==10.13.3.9
