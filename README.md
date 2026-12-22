@@ -10,7 +10,7 @@ they save? ResNet-50 and ViT-Tiny/Small/Base on BloodMNIST, DermaMNIST, PathMNIS
 conda create -y -p ~/medcomp/env python=3.11
 ```
 ```bash
-~/medcomp/env/bin/pip install wheel && ~/medcomp/env/bin/pip install -r requirements.txt
+PYTHONNOUSERSITE=1 NVIDIA_TENSORRT_DISABLE_INTERNAL_PIP=1 ~/medcomp/env/bin/pip install -r requirements.txt
 ```
 
 ## Run
@@ -18,7 +18,7 @@ conda create -y -p ~/medcomp/env python=3.11
 First a short test of every step on random images (its numbers mean nothing):
 
 ```bash
-~/medcomp/env/bin/python scripts/run.py --test
+~/medcomp/env/bin/python -s scripts/run.py --test
 ```
 
 Then the real run, inside tmux so that it keeps going after you disconnect:
@@ -27,7 +27,7 @@ Then the real run, inside tmux so that it keeps going after you disconnect:
 tmux new -s medcomp
 ```
 ```bash
-~/medcomp/env/bin/python scripts/run.py 2>&1 | tee -a ~/medcomp/run.log
+~/medcomp/env/bin/python -s scripts/run.py 2>&1 | tee -a ~/medcomp/run.log
 ```
 
 Leave with Ctrl-b, then d. Come back with:
