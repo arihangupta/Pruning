@@ -1,10 +1,12 @@
 """MedMNIST 224x224 (official splits): download once, then read batches straight from disk to the GPU."""
 import hashlib
+import math
 import urllib.request
 import zipfile
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 from config import DATASETS, MULTILABEL, ROOT, SEED, TEST
 
@@ -38,14 +40,28 @@ def arrays(ds, split):
     return np.load(d / f"{split}_images.npy", mmap_mode="r"), np.load(d / f"{split}_labels.npy")
 
 
-def batches(ds, split, size, epoch=None):
-    """Normalized images and labels on the GPU; shuffled if `epoch` is given (same order every time for one epoch)."""
+def flip_rotate_jitter(x, g):
+    """Random left-right flip, rotation up to 15 degrees, brightness and contrast +-20%, drawn for each image."""
+    r = torch.rand(4, len(x), generator=g, device=DEV)
+    angle, flip, zero = (r[0] * 30 - 15) * math.pi / 180, (r[1] < 0.5) * 2 - 1, torch.zeros(len(x), device=DEV)
+    turn = torch.stack([angle.cos() * flip, -angle.sin(), zero, angle.sin() * flip, angle.cos(), zero], 1).view(-1, 2, 3)
+    x = F.grid_sample(x, F.affine_grid(turn, x.shape, align_corners=False), mode="nearest", align_corners=False)
+    bright, contrast = (0.8 + 0.4 * r[2:]).view(2, -1, 1, 1, 1)
+    x = (x * bright).clamp(0, 1)
+    gray = (x * torch.tensor([.299, .587, .114], device=DEV).view(3, 1, 1)).sum(1).mean((1, 2)).view(-1, 1, 1, 1)
+    return (contrast * x + (1 - contrast) * gray).clamp(0, 1)
+
+
+def batches(ds, split, size, epoch=None, augment=False):
+    """Normalized images and labels on the GPU; shuffled if `epoch` is given (the same way every time for one epoch)."""
     x, y = arrays(ds, split)
     order = np.arange(len(x)) if epoch is None else np.random.default_rng([SEED, epoch]).permutation(len(x))
     mean, std = (torch.tensor(v, device=DEV).view(1, 3, 1, 1) for v in ([.485, .456, .406], [.229, .224, .225]))
+    g = torch.Generator(DEV).manual_seed(SEED + (epoch or 0))
     for i in range(0, len(x), size):
         idx = np.sort(order[i:i + size])
         img = torch.from_numpy(x[idx]).to(DEV).float() / 255
         img = img.permute(0, 3, 1, 2) if img.ndim == 4 else img[:, None].expand(-1, 3, -1, -1)
+        img = flip_rotate_jitter(img, g) if augment else img
         lab = torch.from_numpy(y[idx]).to(DEV)
         yield (img - mean) / std, lab.float() if ds == MULTILABEL else lab[:, 0].long()
