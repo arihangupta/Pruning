@@ -11,6 +11,7 @@ from scipy.stats import rankdata
 
 from config import BATCH, BOOTSTRAPS, LR, MULTILABEL, PATIENCE, SEED
 from data import DEV, arrays, batches
+from models import task_loss
 
 pynvml.nvmlInit()
 GPU = pynvml.nvmlDeviceGetHandleByIndex(0)
@@ -70,14 +71,13 @@ def fit(net, ds, epochs, ckpt, teacher=None):
         for k, v in parts.items():
             v.load_state_dict(c[k])
     amp = torch.autocast(DEV, torch.float16)
-    task = F.binary_cross_entropy_with_logits if ds == MULTILABEL else F.cross_entropy
 
     def epoch():
         net.train()
-        for x, y in batches(ds, "train", BATCH, epoch=len(log)):
+        for x, y in batches(ds, "train", BATCH, epoch=len(log), augment=hasattr(net, "blocks")):  # ViT only
             with amp:
                 z = net(x)
-            loss = task(z.float(), y)
+            loss = task_loss(z.float(), y, ds)
             if teacher:
                 with torch.no_grad(), amp:
                     t = teacher(x)

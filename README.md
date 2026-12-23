@@ -40,6 +40,17 @@ If it stops, or some steps failed, start it again: finished steps are skipped an
 Never start it twice at the same time. To redo a model after changing the code, delete its folder in `~/medcomp/models/<dataset>/`
 and its lines in `~/medcomp/bench.csv`.
 
+## Models (per dataset)
+
+| Name | What it is |
+|---|---|
+| `resnet50`, `vit_*` | fine-tuned from ImageNet weights |
+| `*-ft` | the same, trained 10 epochs more (control for the training that follows pruning) |
+| `*-prune0.5` | half of the units removed, then 10 epochs. ResNet: activation x gradient x weight, stage by stage with a short retraining after each. ViT: Taylor scores of heads, MLP neurons and embedding dimensions |
+| `resnet50-prune0.5-kd` | pruned the same way, then taught by the unpruned model |
+| `resnet50-slim0.5-kd` | half as wide from the start, random weights, taught by the full model |
+| `vit_tiny-kd-vit_base` | ViT-Tiny from ImageNet weights, taught by ViT-Base |
+
 ## Results
 
 `~/medcomp/results.csv` has one row per dataset, model and precision: AUC and accuracy on the full test set, AUC change against
@@ -51,7 +62,7 @@ idle, and the number of images after which the energy spent on compressing is pa
 | File | Content |
 |---|---|
 | `scripts/config.py` | all settings |
-| `scripts/data.py` | download, batches |
+| `scripts/data.py` | download, batches, ViT augmentation |
 | `scripts/models.py` | ResNet-50, ViTs, pruning |
 | `scripts/train.py` | training and distillation, metrics, energy |
 | `scripts/engine.py` | TensorRT engines, int8 |

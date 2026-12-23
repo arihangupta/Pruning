@@ -12,14 +12,14 @@ import torch
 from config import ARCHS, BENCH_BATCHES, BENCH_SECONDS, DATASETS, EPOCHS, FT_EPOCHS, KD, PRECISIONS, RATIOS, REPEATS, ROOT, SEED
 from data import DEV, download
 from engine import Engine, build as build_engine
-from models import build, prune
+from models import Slim, build, prune, restore
 from train import auc_acc, bootstrap, fit, measure, predict
 
 failed = []
 
 
 def plan():
-    """name, architecture, width kept, model it starts from (None = ImageNet), teacher, epochs"""
+    """name, architecture, width kept, model it starts from (None = ImageNet, or random if slim), teacher, epochs"""
     for a in ARCHS:
         yield a, a, 1, None, None, EPOCHS
         yield f"{a}-ft", a, 1, a, None, FT_EPOCHS  # control: the extra training of pruning, without pruning
@@ -27,6 +27,7 @@ def plan():
             yield f"{a}-prune{r}", a, 1 - r, a, None, FT_EPOCHS
             if a == "resnet50":
                 yield f"{a}-prune{r}-kd", a, 1 - r, a, a, EPOCHS
+                yield f"{a}-slim{r}-kd", a, 1 - r, None, a, EPOCHS
     for teacher, student in KD:
         yield f"{student}-kd-{teacher}", student, 1, None, teacher, EPOCHS
 
@@ -45,23 +46,31 @@ def attempt(label, fn, *args):
 
 
 def load(ds, name):
-    _, arch, keep, *_ = next(p for p in plan() if p[0] == name)
-    net = build(arch, DATASETS[ds], keep)
-    net.load_state_dict(torch.load(ROOT / "models" / ds / name / "model.pt"))
-    return net.to(DEV).eval()
+    return restore(name.split("-")[0], torch.load(ROOT / "models" / ds / name / "model.pt"))
 
 
 def train(ds, name, arch, keep, start, teacher, epochs):
     d = ROOT / "models" / ds / name
     d.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(SEED)
-    net = build(arch, DATASETS[ds], keep, pretrained=start is None)
-    if start:
-        net = prune(load(ds, start).cpu(), net)
+    pruned = d / "pruned.pt"  # kept until the model is finished, so that a restart continues with the same channels
+    if keep < 1 and start and not pruned.exists():
+        nets = [load(ds, start)]
+        _, joules = measure(lambda: nets.append(prune(arch, nets[0], ds, keep)))
+        torch.save({"net": nets[1].state_dict(), "joules": joules}, d / "tmp.pt")
+        (d / "tmp.pt").rename(pruned)
+    steps = [torch.load(pruned)] if pruned.exists() else []
+    if steps:
+        net = restore(arch, steps[0].pop("net"))
+    elif start:
+        net = load(ds, start)
+    else:
+        net = build(arch, DATASETS[ds]) if keep == 1 else Slim([int(n * keep) for n in (64, 128, 256, 512)], DATASETS[ds])
     best, log = fit(net, ds, epochs, d / "checkpoint.pt", load(ds, teacher) if teacher else None)
     torch.save(best, d / "model.pt")
-    (d / "log.json").write_text(json.dumps(log))  # written last: marks the model as finished
+    (d / "log.json").write_text(json.dumps(steps + log))  # written last: marks the model as finished
     (d / "checkpoint.pt").unlink()
+    pruned.unlink(missing_ok=True)
 
 
 def convert(ds, name, precision):
@@ -111,7 +120,7 @@ def report(csv):
                              **dict(zip(["auc_low", "auc_high"], np.percentile(new["boot"], [2.5, 97.5]))),
                              "auc_change": new["score"][0] - old["score"][0],
                              **dict(zip(["change_low", "change_high"], np.percentile(new["boot"] - old["boot"], [2.5, 97.5]))),
-                             "params_M": sum(v.numel() for v in build(arch, DATASETS[ds], keep).parameters()) / 1e6,
+                             "params_M": sum(v.numel() for v in load(ds, name).parameters()) / 1e6,
                              "engine_MB": (d / f"{p}.engine").stat().st_size / 1e6, **speed,
                              "speedup": speed[fast] / ref[fast], "energy_ratio": speed[energy] / ref[energy], "training_kJ": joules / 1000,
                              # images after which the energy spent on compressing is paid back
