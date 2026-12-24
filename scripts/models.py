@@ -85,6 +85,8 @@ def prune_resnet(net, ds, keep):
                 w[k] = w[k][:, out]
         for k in ["fc.weight"] if i == 4 else [f"layer{i + 1}.0.conv1.weight", f"layer{i + 1}.0.downsample.0.weight"]:
             w[k] = w[k][:, out]  # the layers that read this stage's output
+        if i == 1 and len(out) == 64:  # as wide as its input: ResNet then has no shortcut layer here
+            w = {k: v for k, v in w.items() if not k.startswith("layer1.0.downsample")}
         net = restore("resnet50", w).train().requires_grad_(False)
         stage = getattr(net, f"layer{i}").requires_grad_(True)
         opt = torch.optim.Adam(stage.parameters(), lr=3e-4)
