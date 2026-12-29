@@ -31,7 +31,8 @@ class Attention(nn.Module):
     def forward(self, x, attn_mask=None):
         n, tokens, _ = x.shape
         q, k, v = self.qkv(x).reshape(n, tokens, 3, self.heads, 64).permute(2, 0, 3, 1, 4).unbind(0)
-        return self.proj(F.scaled_dot_product_attention(q, k, v).transpose(1, 2).reshape(n, tokens, 64 * self.heads))
+        a = (q @ k.transpose(-2, -1) / 8).softmax(-1)  # TensorRT 10.7 miscalculates F.scaled_dot_product_attention
+        return self.proj((a @ v).transpose(1, 2).reshape(n, tokens, 64 * self.heads))
 
 
 def build(arch, classes, **kwargs):

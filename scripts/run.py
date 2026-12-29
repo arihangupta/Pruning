@@ -1,5 +1,6 @@
 """Run the whole experiment: python run.py [--test]. Finished work is skipped, so to resume or retry just start it again."""
 import json
+import math
 import random
 import sys
 import time
@@ -10,7 +11,7 @@ import pandas as pd
 import torch
 
 from config import ARCHS, BENCH_BATCHES, BENCH_SECONDS, DATASETS, EPOCHS, FT_EPOCHS, KD, PRECISIONS, RATIOS, REPEATS, ROOT, SEED
-from data import DEV, download
+from data import DEV, batches, download
 from engine import Engine, build as build_engine
 from models import Slim, build, prune, restore
 from train import auc_acc, bootstrap, fit, measure, predict
@@ -76,8 +77,15 @@ def train(ds, name, arch, keep, start, teacher, epochs):
 def convert(ds, name, precision):
     """Build the engine and evaluate it on the full test set."""
     d = ROOT / "models" / ds / name
-    (d / f"{precision}.engine").write_bytes(build_engine(load(ds, name), ds, precision))
-    z, y = predict(Engine(d / f"{precision}.engine"), ds, "test")
+    net = load(ds, name)
+    (d / f"{precision}.engine").write_bytes(build_engine(net, ds, precision))
+    engine, (x, _) = Engine(d / f"{precision}.engine"), next(batches(ds, "test", 128))
+    with torch.inference_mode():
+        want = net(x)
+        error = ((engine(x) - want).norm() / want.norm()).item()
+    print(f"    difference from PyTorch: {error:.2%}")
+    assert error < {"fp32": 0.001, "fp16": 0.05, "int8": math.inf}[precision], "the engine does not match PyTorch"
+    z, y = predict(engine, ds, "test")
     np.savez(d / "tmp.npz", score=auc_acc(z, y), boot=bootstrap(z, y))
     (d / "tmp.npz").rename(d / f"{precision}.npz")  # written last: marks the engine as finished
 
