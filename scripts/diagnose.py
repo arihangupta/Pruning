@@ -1,70 +1,79 @@
-"""Where do the TensorRT engines lose accuracy? Reads the finished models; its own engines go to a temporary folder."""
-import tempfile
-from pathlib import Path
-
+"""Why do some ResNets collapse in int8? Compares calibration methods in PyTorch on up to 2048 test images. Changes nothing."""
+import numpy as np
 import torch
+import torch.nn.functional as F
 
 import engine
-import models
-from config import ROOT
-from data import DEV
+from data import batches
 from run import load
-from train import auc_acc, predict
+from train import auc_acc
 
-TMP = Path(tempfile.mkdtemp())
-
-
-def show(label, make, ds):
-    try:
-        auc, acc = auc_acc(*predict(make(), ds, "test"))
-        print(f"  {label:42s} AUC {auc:.4f}  accuracy {acc:.4f}", flush=True)
-    except Exception as e:
-        print(f"  {label:42s} {type(e).__name__}: {str(e)[:150]}", flush=True)
-    torch.cuda.empty_cache()
+seen = {}  # layer: [(largest value, sample of values) per calibration batch]
 
 
-def fresh(net, ds, precision):
-    (TMP / "e").write_bytes(engine.build(net, ds, precision))
-    return engine.Engine(TMP / "e")
+def forward(self, x):
+    if self.training:  # calibration
+        v = x.abs().flatten()
+        seen.setdefault(self, []).append((v.max().item(), v[::max(1, len(v) // 100000)].cpu()))
+        return self.layer(x)
+    k, w = self.layer, self.layer.weight
+    if "a" in self.mode:
+        x = torch.fake_quantize_per_tensor_affine(x, self.peak / 127, 0, -128, 127)
+    if "w" in self.mode:
+        w = torch.fake_quantize_per_channel_affine(w, self.scale, self.zero, 0, -128, 127)
+    return F.linear(x, w, k.bias) if isinstance(k, torch.nn.Linear) else F.conv2d(x, w, k.bias, k.stride, k.padding)
 
 
-def finished(ds, name, precision):
-    return engine.Engine(ROOT / "models" / ds / name / f"{precision}.engine")
+def largest(s):
+    return max(m for m, _ in s)
 
 
-def amp(net):
-    def f(x):
-        with torch.autocast(DEV, torch.float16):
-            return net(x)
-    return f
+def quantile(p):
+    return lambda s: float(np.mean([np.quantile(v.numpy(), p) for _, v in s]))
 
 
-def plain(self, x, attn_mask=None):
-    """The same attention, written out as matrix products."""
-    n, tokens, _ = x.shape
-    q, k, v = self.qkv(x).reshape(n, tokens, 3, self.heads, 64).permute(2, 0, 3, 1, 4).unbind(0)
-    a = (q @ k.transpose(-2, -1) / 8).softmax(-1)
-    return self.proj((a @ v).transpose(1, 2).reshape(n, tokens, 64 * self.heads))
+def least_squares(s):
+    v, top = torch.cat([v for _, v in s]), largest(s)
+    return min((top * f for f in np.linspace(0.02, 1, 50)),
+               key=lambda p: ((v / (p / 127)).round().clamp(max=127) * (p / 127) - v).pow(2).mean().item())
 
 
-print("1. Same weights, PyTorch against the finished fp32 engine (test set)")
-for ds in ("bloodmnist", "dermamnist"):
-    for name in ("resnet50", "resnet50-prune0.5", "vit_tiny", "vit_tiny-ft", "vit_tiny-prune0.25", "vit_small",
-                 "vit_small-prune0.25", "vit_tiny-kd-vit_small", "vit_base"):
-        print(ds, name, flush=True)
-        show("PyTorch fp32", lambda: load(ds, name), ds)
-        show("finished engine fp32", lambda: finished(ds, name, "fp32"), ds)
+RANGES = {"largest value (now)": largest, "mean of batch maxima": lambda s: float(np.mean([m for m, _ in s])),
+          "quantile 0.99999": quantile(.99999), "quantile 0.9999": quantile(.9999), "quantile 0.999": quantile(.999),
+          "least squares": least_squares}
+engine.Quantized.forward = forward
 
-print("\n2. bloodmnist vit_tiny, different ways to run it")
-ds, net = "bloodmnist", load("bloodmnist", "vit_tiny")
-show("PyTorch fp16", lambda: amp(net), ds)
-show("new engine fp32, same code", lambda: fresh(net, ds, "fp32"), ds)
-models.Attention.forward = plain
-show("PyTorch fp32, attention written out", lambda: net, ds)
-show("new engine fp32, attention written out", lambda: fresh(net, ds, "fp32"), ds)
-show("new engine fp16, attention written out", lambda: fresh(net, ds, "fp16"), ds)
+for ds, name in [("dermamnist", "resnet50"), ("dermamnist", "resnet50-prune0.25"), ("pathmnist", "resnet50"), ("bloodmnist", "resnet50")]:
+    print(f"\n{ds} {name}", flush=True)
+    seen.clear()
+    net = load(ds, name)
+    q = engine.quantize(net, ds)
+    layers = {n: m for n, m in q.named_modules() if isinstance(m, engine.Quantized)}
+    test = [b for _, b in zip(range(16), batches(ds, "test", 128, epoch=0))]
 
-print("\n3. dermamnist resnet50 int8: is it the calibration or TensorRT?")
-ds, net = "dermamnist", load("dermamnist", "resnet50")
-show("PyTorch with the int8 rounding", lambda: engine.quantize(net, ds), ds)
-show("finished engine int8", lambda: finished(ds, "resnet50", "int8"), ds)
+    def show(label, model, part=test):
+        with torch.inference_mode():
+            z, y = (torch.cat(v).cpu().numpy() for v in zip(*[(model(x), y) for x, y in part]))
+        auc, acc = auc_acc(z, y)
+        print(f"  {label:34s} AUC {auc:.4f}  accuracy {acc:.4f}", flush=True)
+
+    def use(mode, method=largest):
+        for m in layers.values():
+            m.mode, m.peak = mode, max(method(seen[m]), 1e-8)
+    show("fp32", net)
+    use("w")
+    show("int8 weights only", q)
+    use("a")
+    show("int8 activations only", q)
+    for label, method in RANGES.items():
+        use("aw", method)
+        show(label, q)
+    x, errors = test[0][0], []
+    with torch.inference_mode():
+        want = net(x)
+        for n, m in layers.items():
+            use("")
+            m.mode = "a"
+            errors.append((((q(x) - want).norm() / want.norm()).item(), n, m.peak / least_squares(seen[m])))
+    print("  worst layers (error alone, largest value / least-squares range):",
+          ", ".join(f"{n} {e:.1%} {r:.1f}x" for e, n, r in sorted(errors, reverse=True)[:5]), flush=True)
