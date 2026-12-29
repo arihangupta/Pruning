@@ -16,15 +16,16 @@ MAX_BATCH = 128
 class Quantized(nn.Module):
     """A conv or linear layer with int8 weights (per channel) and int8 input (range from calibration images)."""
 
-    def __init__(self, layer):
+    def __init__(self, layer, clip):
         super().__init__()
-        self.layer, self.peak = layer, 1e-8
+        self.layer, self.clip, self.peaks = layer, clip, []
         self.register_buffer("scale", layer.weight.detach().abs().flatten(1).amax(1).clamp_min(1e-8) / 127)
         self.register_buffer("zero", torch.zeros(len(self.scale), dtype=torch.int32))
 
     def forward(self, x):
         if self.training:  # calibration
-            self.peak = max(self.peak, x.abs().max().item())
+            v = x.abs().flatten()
+            self.peaks.append((v[::max(1, len(v) // 100000)].quantile(0.99999) if self.clip else v.max()).item())
             return self.layer(x)
         x = torch.fake_quantize_per_tensor_affine(x, self.peak / 127, 0, -128, 127)
         w = torch.fake_quantize_per_channel_affine(self.layer.weight, self.scale, self.zero, 0, -128, 127)
@@ -42,7 +43,8 @@ def quantize(net, ds):
                 setattr(m, c, fuse_conv_bn_eval(kids[c], kids[b]))
                 setattr(m, b, nn.Identity())
     layers = [(m, n, c) for m in net.modules() for n, c in m.named_children() if isinstance(c, (nn.Conv2d, nn.Linear))]
-    quantized = [Quantized(c).to(c.weight.device) for _, _, c in layers]
+    clip = not hasattr(net, "blocks")  # rare extreme values ruin the range of ResNets, but ViTs need them
+    quantized = [Quantized(c, clip).to(c.weight.device) for _, _, c in layers]
     for (m, n, _), q in zip(layers, quantized):
         setattr(m, n, q.train())
     with torch.no_grad():
@@ -51,6 +53,8 @@ def quantize(net, ds):
                 net(x)
             else:
                 break
+    for q in quantized:
+        q.peak = max(1e-8, sum(q.peaks) / len(q.peaks) if clip else max(q.peaks))
     return net.eval()
 
 
