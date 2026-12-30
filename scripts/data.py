@@ -11,6 +11,7 @@ import torch.nn.functional as F
 from config import DATASETS, MULTILABEL, ROOT, SEED, TEST
 
 DEV = "cuda" if torch.cuda.is_available() else "cpu"
+MEAN, STD = (torch.tensor(v, device=DEV).view(1, 3, 1, 1) for v in ([.485, .456, .406], [.229, .224, .225]))
 MD5 = {"bloodmnist": "b718ff6835fcbdb22ba9eacccd7b2601", "dermamnist": "8974907d8e169bef5f5b96bc506ae45d",
        "pathmnist": "2c51a510bcdc9cf8ddb2af93af1eadec", "chestmnist": "45bd33e6f06c3e8cdb481c74a89152aa"}
 
@@ -56,7 +57,6 @@ def batches(ds, split, size, epoch=None, augment=False):
     """Normalized images and labels on the GPU; shuffled if `epoch` is given (the same way every time for one epoch)."""
     x, y = arrays(ds, split)
     order = np.arange(len(x)) if epoch is None else np.random.default_rng([SEED, epoch]).permutation(len(x))
-    mean, std = (torch.tensor(v, device=DEV).view(1, 3, 1, 1) for v in ([.485, .456, .406], [.229, .224, .225]))
     g = torch.Generator(DEV).manual_seed(SEED + (epoch or 0))
     for i in range(0, len(x), size):
         idx = np.sort(order[i:i + size])
@@ -64,4 +64,4 @@ def batches(ds, split, size, epoch=None, augment=False):
         img = img.permute(0, 3, 1, 2) if img.ndim == 4 else img[:, None].expand(-1, 3, -1, -1)
         img = flip_rotate_jitter(img, g) if augment else img
         lab = torch.from_numpy(y[idx]).to(DEV)
-        yield (img - mean) / std, lab.float() if ds == MULTILABEL else lab[:, 0].long()
+        yield (img - MEAN) / STD, lab.float() if ds == MULTILABEL else lab[:, 0].long()

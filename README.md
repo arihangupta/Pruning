@@ -54,9 +54,17 @@ and its lines in `~/medcomp/bench.csv`.
 ## Results
 
 `~/medcomp/results.csv` has one row per dataset, model and precision: AUC and accuracy on the full test set, AUC change against
-the uncompressed fp32 model (or the fp32 teacher) with 95% bootstrap intervals, size, latency, throughput, energy per image above
-idle, GPU memory (`gpu_MB_loaded`: the loaded engine; `gpu_MB_batch1`/`32`: plus its working memory, without the images), and the
-number of images after which the energy spent on compressing is paid back.
+the uncompressed fp32 model (or the fp32 teacher) with 95% bootstrap intervals, size, speed, energy and GPU memory. Everything is
+measured on engines that take one image at a time. Times run from the image in main memory to the answer.
+
+| Column | Meaning |
+|---|---|
+| `single_ms`, `single_max_ms` | one image after a pause of a second, as when a physician opens it: median and slowest |
+| `video_ms`, `video_p99_ms` | delay of a frame in a live video of 30 frames per second: median and 99th percentile |
+| `video_late`, `video_W` | share of frames not ready before the next one arrives; total GPU power during the video |
+| `max_fps`, `J_img` | frames per second and energy per image (above idle) without pauses; `speedup` and `energy_ratio` compare these |
+| `gpu_MB_loaded`, `gpu_MB` | GPU memory of the loaded engine, without and with its working memory |
+| `break_even_images` | images after which the energy spent on compressing is paid back |
 
 ## Files
 
