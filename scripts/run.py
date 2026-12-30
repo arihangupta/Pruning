@@ -1,4 +1,5 @@
 """Run the whole experiment: python run.py [--test]. Finished work is skipped, so to resume or retry just start it again."""
+import functools
 import json
 import math
 import random
@@ -10,8 +11,9 @@ import numpy as np
 import pandas as pd
 import torch
 
-from config import ARCHS, BENCH_BATCHES, BENCH_SECONDS, DATASETS, EPOCHS, FT_EPOCHS, KD, PRECISIONS, RATIOS, REPEATS, ROOT, SEED
-from data import DEV, batches, download
+from config import (ARCHS, BENCH_SECONDS, DATASETS, EPOCHS, FT_EPOCHS, KD, PRECISIONS, RATIOS, REPEATS, ROOT, SEED, SINGLES,
+                    VIDEO_FPS)
+from data import DEV, MEAN, STD, batches, download
 from engine import Engine, build as build_engine, memory
 from models import Slim, build, prune, restore
 from train import auc_acc, bootstrap, fit, measure, predict
@@ -82,43 +84,65 @@ def convert(ds, name, precision):
     engine, (x, _) = Engine(d / f"{precision}.engine"), next(batches(ds, "test", 128))
     with torch.inference_mode():
         want = net(x)
-        error = ((engine(x) - want).norm() / want.norm()).item()
+        error = ((torch.cat([engine(v) for v in x.split(1)]) - want).norm() / want.norm()).item()
     print(f"    difference from PyTorch: {error:.2%}")
     assert error < {"fp32": 0.001, "fp16": 0.05, "int8": math.inf}[precision], "the engine does not match PyTorch"
-    z, y = predict(engine, ds, "test")
+    z, y = predict(engine, ds, "test", 1)
     np.savez(d / "tmp.npz", score=auc_acc(z, y), boot=bootstrap(z, y))
     (d / "tmp.npz").rename(d / f"{precision}.npz")  # written last: marks the engine as finished
 
 
 def bench(ds, name, precision, repeat, csv):
-    net, rows = Engine(ROOT / "models" / ds / name / f"{precision}.engine"), []
-    for size in BENCH_BATCHES:
-        x, n = torch.randn(size, 3, 224, 224, device=DEV), 0
+    """One image at a time, from the image in main memory to the answer: back to back, as live video, and with pauses."""
+    net = Engine(ROOT / "models" / ds / name / f"{precision}.engine")
+    image = torch.randint(0, 256, (1, 3, 224, 224), dtype=torch.uint8)
 
-        def loop(seconds):
-            nonlocal n
-            n, end = 0, time.time() + seconds
-            while time.time() < end:
-                net(x)
-                torch.cuda.synchronize()
-                n += 1
-        loop(BENCH_SECONDS / 5)  # warm up
-        seconds, joules = measure(lambda: loop(BENCH_SECONDS))
-        rows.append([ds, name, precision, repeat, size, 1000 * seconds / n, n * size / seconds, joules / n / size])
-    pd.DataFrame(rows, columns=["dataset", "model", "precision", "repeat", "batch", "ms", "img_s", "J_img"]).to_csv(
-        csv, mode="a", header=not csv.exists(), index=False)
+    def answer(due):
+        """Milliseconds from the moment the image was due."""
+        net((image.to(DEV).float() / 255 - MEAN) / STD).cpu()
+        return 1000 * (time.perf_counter() - due)
+
+    def back_to_back(seconds):
+        n, end = 0, time.perf_counter() + seconds
+        while time.perf_counter() < end:
+            answer(0)
+            n += 1
+        return n
+
+    def video():
+        start = time.perf_counter() + 0.1
+        for i in range(VIDEO_FPS * BENCH_SECONDS):
+            time.sleep(max(0, start + i / VIDEO_FPS - time.perf_counter()))
+            frames.append(answer(start + i / VIDEO_FPS))
+    back_to_back(1)  # warm up
+    n, frames, singles = [], [], []
+    seconds, joules = measure(lambda: n.append(back_to_back(BENCH_SECONDS / 2)))
+    video_seconds, video_joules = measure(video)
+    for _ in range(SINGLES):
+        time.sleep(1)
+        singles.append(answer(time.perf_counter()))
+    row = {"dataset": ds, "model": name, "precision": precision, "repeat": repeat, "single_ms": np.median(singles),
+           "single_max_ms": max(singles), "video_ms": np.median(frames), "video_p99_ms": np.percentile(frames, 99),
+           "video_late": np.mean(np.array(frames) > 1000 / VIDEO_FPS),  # share of frames not ready when the next one arrives
+           "video_W": video_joules / video_seconds + measure.idle,  # total power of the GPU, idle power included
+           "max_fps": n[0] / seconds, "J_img": joules / n[0]}
+    pd.DataFrame([row]).to_csv(csv, mode="a", header=not csv.exists(), index=False)
 
 
 def add_memory(ds, name, precision, csv):
-    row = [ds, name, precision, *memory(ROOT / "models" / ds / name / f"{precision}.engine", BENCH_BATCHES)]
-    columns = ["dataset", "model", "precision", "gpu_MB_loaded", *(f"gpu_MB_batch{n}" for n in BENCH_BATCHES)]
-    pd.DataFrame([row], columns=columns).to_csv(csv, mode="a", header=not csv.exists(), index=False)
+    row = [ds, name, precision, *memory(ROOT / "models" / ds / name / f"{precision}.engine")]
+    pd.DataFrame([row], columns=["dataset", "model", "precision", "gpu_MB_loaded", "gpu_MB"]).to_csv(
+        csv, mode="a", header=not csv.exists(), index=False)
+
+
+@functools.cache
+def parameters(ds, name):
+    return sum(v.numel() for v in load(ds, name).parameters()) / 1e6
 
 
 def report(csv, mem):
     """results.csv: every model and precision against its own fp32 baseline (the unpruned model or the teacher)."""
-    b = pd.read_csv(csv).groupby(["dataset", "model", "precision", "batch"])[["ms", "img_s", "J_img"]].median().unstack()
-    b.columns = [f"{m}_batch{n}" for m, n in b.columns]
+    b = pd.read_csv(csv).groupby(["dataset", "model", "precision"]).median().drop(columns="repeat")
     b = b.join(pd.read_csv(mem).set_index(["dataset", "model", "precision"]))
     rows = []
     for ds in DATASETS:
@@ -129,17 +153,16 @@ def report(csv, mem):
                     continue
                 new, old = np.load(d / f"{p}.npz"), np.load(d.parent / base / "fp32.npz")
                 speed, ref = b.loc[(ds, name, p)], b.loc[(ds, base, "fp32")]
-                fast, energy = f"img_s_batch{BENCH_BATCHES[-1]}", f"J_img_batch{BENCH_BATCHES[-1]}"
                 joules = sum(e["joules"] for e in json.loads((d / "log.json").read_text()))
                 rows.append({"dataset": ds, "model": name, "precision": p, "auc": new["score"][0], "accuracy": new["score"][1],
                              **dict(zip(["auc_low", "auc_high"], np.percentile(new["boot"], [2.5, 97.5]))),
                              "auc_change": new["score"][0] - old["score"][0],
                              **dict(zip(["change_low", "change_high"], np.percentile(new["boot"] - old["boot"], [2.5, 97.5]))),
-                             "params_M": sum(v.numel() for v in load(ds, name).parameters()) / 1e6,
-                             "engine_MB": (d / f"{p}.engine").stat().st_size / 1e6, **speed,
-                             "speedup": speed[fast] / ref[fast], "energy_ratio": speed[energy] / ref[energy], "training_kJ": joules / 1000,
+                             "params_M": parameters(ds, name), "engine_MB": (d / f"{p}.engine").stat().st_size / 1e6, **speed,
+                             "speedup": speed["max_fps"] / ref["max_fps"], "energy_ratio": speed["J_img"] / ref["J_img"],
+                             "training_kJ": joules / 1000,
                              # images after which the energy spent on compressing is paid back
-                             "break_even_images": joules / (ref[energy] - speed[energy]) if name != base and speed[energy] < ref[energy] else None})
+                             "break_even_images": joules / (ref["J_img"] - speed["J_img"]) if name != base and speed["J_img"] < ref["J_img"] else None})
     pd.DataFrame(rows).to_csv(ROOT / "results.csv", index=False)
 
 

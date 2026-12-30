@@ -13,7 +13,7 @@ KD = [("vit_base", "vit_small"), ("vit_base", "vit_tiny"), ("vit_small", "vit_ti
 PRECISIONS = ["fp32", "fp16", "int8"]
 SEED, BATCH, LR = 42, 64, 1e-4
 EPOCHS, FT_EPOCHS, PATIENCE = 50, 10, 10  # baselines and KD | after pruning | early stopping
-BENCH_BATCHES, BENCH_SECONDS, REPEATS, BOOTSTRAPS = [1, 32], 10, 3, 500
+VIDEO_FPS, BENCH_SECONDS, SINGLES, REPEATS, BOOTSTRAPS = 30, 10, 10, 3, 500  # SINGLES: images with a pause between them
 if TEST:
     DATASETS, ARCHS, RATIOS, KD = {"bloodmnist": 8, "chestmnist": 14}, ["resnet50", "vit_tiny"], [0.5], [("resnet50", "vit_tiny")]
-    EPOCHS, FT_EPOCHS, BENCH_SECONDS, REPEATS, BOOTSTRAPS = 1, 1, 1, 1, 20
+    EPOCHS, FT_EPOCHS, BENCH_SECONDS, SINGLES, REPEATS, BOOTSTRAPS = 1, 1, 1, 2, 1, 20
