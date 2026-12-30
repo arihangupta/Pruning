@@ -55,7 +55,8 @@ and its lines in `~/medcomp/bench.csv`.
 
 `~/medcomp/results.csv` has one row per dataset, model and precision: AUC and accuracy on the full test set, AUC change against
 the uncompressed fp32 model (or the fp32 teacher) with 95% bootstrap intervals, size, latency, throughput, energy per image above
-idle, and the number of images after which the energy spent on compressing is paid back.
+idle, GPU memory (`gpu_MB_loaded`: the loaded engine; `gpu_MB_batch1`/`32`: plus its working memory, without the images), and the
+number of images after which the energy spent on compressing is paid back.
 
 ## Files
 
