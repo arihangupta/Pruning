@@ -12,7 +12,7 @@ import torch
 
 from config import ARCHS, BENCH_BATCHES, BENCH_SECONDS, DATASETS, EPOCHS, FT_EPOCHS, KD, PRECISIONS, RATIOS, REPEATS, ROOT, SEED
 from data import DEV, batches, download
-from engine import Engine, build as build_engine
+from engine import Engine, build as build_engine, memory
 from models import Slim, build, prune, restore
 from train import auc_acc, bootstrap, fit, measure, predict
 
@@ -109,10 +109,17 @@ def bench(ds, name, precision, repeat, csv):
         csv, mode="a", header=not csv.exists(), index=False)
 
 
-def report(csv):
+def add_memory(ds, name, precision, csv):
+    row = [ds, name, precision, *memory(ROOT / "models" / ds / name / f"{precision}.engine", BENCH_BATCHES)]
+    columns = ["dataset", "model", "precision", "gpu_MB_loaded", *(f"gpu_MB_batch{n}" for n in BENCH_BATCHES)]
+    pd.DataFrame([row], columns=columns).to_csv(csv, mode="a", header=not csv.exists(), index=False)
+
+
+def report(csv, mem):
     """results.csv: every model and precision against its own fp32 baseline (the unpruned model or the teacher)."""
     b = pd.read_csv(csv).groupby(["dataset", "model", "precision", "batch"])[["ms", "img_s", "J_img"]].median().unstack()
     b.columns = [f"{m}_batch{n}" for m, n in b.columns]
+    b = b.join(pd.read_csv(mem).set_index(["dataset", "model", "precision"]))
     rows = []
     for ds in DATASETS:
         for name, arch, keep, start, teacher, _ in plan():
@@ -137,7 +144,7 @@ def report(csv):
 
 
 def main():
-    csv, out = ROOT / "bench.csv", ROOT / "models"
+    csv, mem, out = ROOT / "bench.csv", ROOT / "memory.csv", ROOT / "models"
     ROOT.mkdir(parents=True, exist_ok=True)
     for ds in DATASETS:
         attempt(f"data {ds}", download, ds)
@@ -155,7 +162,10 @@ def main():
     for i, t in enumerate(todo, 1):
         if t not in done:
             attempt(f"benchmark {i}/{len(todo)}: {' '.join(map(str, t))}", bench, *t, csv)
-    attempt("report", report, csv)
+    done = set(map(tuple, pd.read_csv(mem)[["dataset", "model", "precision"]].values)) if mem.exists() else set()
+    for t in sorted({t[:3] for t in todo} - done):
+        attempt(f"memory: {' '.join(t)}", add_memory, *t, mem)
+    attempt("report", report, csv, mem)
     print(f"\nFAILED ({len(failed)}): {failed}\nStart again to retry them." if failed else f"\nALL DONE: {ROOT / 'results.csv'}")
     sys.exit(bool(failed))
 

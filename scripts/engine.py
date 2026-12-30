@@ -98,3 +98,18 @@ class Engine:
         self.context.set_tensor_address("y", y.data_ptr())
         assert self.context.execute_async_v3(torch.cuda.current_stream().cuda_stream), "TensorRT inference failed"
         return y
+
+
+def memory(path, sizes):
+    """GPU memory in MB: the loaded engine alone, then with the working memory for each batch size (without the images)."""
+    for _ in range(2):  # the first time also loads what all engines share
+        free = torch.cuda.mem_get_info()[0]
+        engine = trt.Runtime(trt.Logger(trt.Logger.ERROR)).deserialize_cuda_engine(path.read_bytes())
+        context, work = engine.create_execution_context_without_device_memory(), []
+        loaded = free - torch.cuda.mem_get_info()[0]
+        for n in sizes:
+            context.set_input_shape("x", (n, 3, 224, 224))
+            work.append(context.update_device_memory_size_for_shapes())
+        del context, engine
+    assert loaded > 0, "no memory use was measured"
+    return [m / 1e6 for m in [loaded, *(loaded + w for w in work)]]
